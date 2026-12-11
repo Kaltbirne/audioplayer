@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Audio Player
+Exec=audioplayer %U
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+MimeType=audio/mpeg;audio/ogg;audio/opus;audio/flac;audio/wav;audio/mp4;audio/aac;

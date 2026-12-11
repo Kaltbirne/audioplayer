@@ -1,0 +1,4299 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include <time.h>
+#include <limits.h>
+#include <strings.h>
+#include <SDL3/SDL.h>
+#include <SDL3_ttf/SDL_ttf.h>
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <signal.h>
+#include <systemd/sd-bus.h>
+#include <unistd.h>
+
+#define WIN_W 640
+#define WIN_H 172
+#define WIN_H_NERD 328
+#define SAMPLE_RATE 48000
+#define CHANNELS 2
+#define BYTES_PER_SAMPLE (CHANNELS * (int)sizeof(float))
+#define SKIP_SECONDS 10.0
+#define RESCAN_INTERVAL_MS 10000
+
+#define MPRIS_BUS_NAME "org.mpris.MediaPlayer2.audioplayer"
+
+#define FOCUS_COUNT 8
+
+#define PREFERRED_FONT_PATH "/usr/share/fonts/TTF/JetBrainsMonoNerdFontMono-Bold.ttf"
+
+#define CHOOSER_W            680
+#define CHOOSER_PAD          16.0f
+#define CHOOSER_HEADER_H     40.0f
+#define CHOOSER_LIST_TOP     (CHOOSER_PAD + CHOOSER_HEADER_H)
+#define CHOOSER_ROW_H        34.0f
+#define CHOOSER_VISIBLE_ROWS 10
+#define CHOOSER_H            ((int)(CHOOSER_LIST_TOP + (CHOOSER_VISIBLE_ROWS * CHOOSER_ROW_H) + CHOOSER_PAD))
+
+typedef enum {
+    SORT_TITLE_AZ = 0,
+    SORT_TITLE_ZA,
+    SORT_FIRST_ADDED,
+    SORT_LAST_ADDED,
+    SORT_RECENT_LISTENED,
+    SORT_OLDEST_LISTENED,
+    SORT_MODE_COUNT
+} ChooserSortMode;
+
+typedef struct {
+    char *path;
+    char title[256];
+    char artist[256];
+    char duration_str[16];
+    time_t added_at;
+    time_t last_listened;
+} MusicLibraryItem;
+
+typedef struct {
+    bool is_light;
+    SDL_Color bg;
+    SDL_Color surface;
+    SDL_Color border;
+    SDL_Color text_primary;
+    SDL_Color text_secondary;
+    SDL_Color track_line;
+    SDL_Color accent;
+    SDL_Color knob;
+    SDL_Color active_btn;
+} ThemePalette;
+
+typedef struct {
+    char **items;
+    size_t count;
+    size_t cap;
+} Playlist;
+
+typedef struct {
+    bool valid;
+    char codec[128];
+    char container[128];
+    char sample_rate[64];
+    char bitrate[64];
+    char title[256];
+    char artist[256];
+    double duration_sec;
+    int64_t file_size;
+} TrackMeta;
+
+typedef struct {
+		SDL_Window *chooser_win;
+    SDL_Renderer *chooser_ren;
+    Uint32 chooser_win_id;
+    MusicLibraryItem *lib_items;
+    size_t lib_count;
+    size_t lib_cap;
+    int lib_scroll_offset;
+    int lib_hover_idx;
+
+    bool headless;
+    SDL_Window *window;
+    SDL_Renderer *renderer;
+    SDL_AudioStream *stream;
+    SDL_AudioDeviceID audio_dev;
+    SDL_Cursor *cursor_default;
+    SDL_Cursor *cursor_hand;
+    bool using_hand_cursor;
+
+    Playlist playlist;
+    char **watch_roots;
+    size_t watch_root_count;
+    size_t watch_root_cap;
+    uint64_t last_scan_ms;
+
+    int track_idx;
+    TrackMeta meta;
+
+    pid_t decode_pid;
+    int pcm_fd;
+    bool decode_eof;
+    bool paused;
+    bool show_nerd_info;
+    bool show_shortcuts;
+    int shortcut_hover_idx;
+
+    double track_start_pos_sec;
+    uint64_t bytes_fed_from_seek;
+    double current_pos_sec;
+
+		bool shuffle_enabled;
+    int *shuffle_order;
+    size_t shuffle_count;
+    int shuffle_pos;
+		int volume;
+    TTF_Font *font;
+    bool focus_visible;
+
+		int focus_idx;
+
+		int lib_offset;
+    int lib_selected_idx;
+    bool chooser_focus_visible;
+    bool chooser_show_shortcuts;
+    int chooser_shortcut_hover_idx;
+
+    pid_t download_pid;
+    bool download_modal_open;
+    char download_url[1024];
+    int download_cursor;
+    char download_status[160];
+
+		ChooserSortMode sort_mode;
+    bool sort_menu_open;
+    int sort_menu_hover;
+
+		bool chooser_edit_mode;      /* Toggled by top-right "Edit" button */
+    bool meta_editor_open;       /* Active inline modal for Title & Artist */
+    int meta_edit_item_idx;      /* Index in p->lib_items being edited */
+    int meta_edit_field;         /* 0 = Title, 1 = Artist */
+    char meta_edit_title[256];
+    char meta_edit_artist[256];
+    int meta_edit_cursor;        /* Byte offset in active meta_edit_* buffer */
+
+    sd_bus *bus;
+    bool mpris_ok;
+} Player;
+
+// Declarations
+static void get_volume_buttons(int win_w, SDL_FRect out_btns[10]);
+static bool playlist_add(Playlist *pl, const char *path);
+static bool playlist_add_path(Playlist *pl, const char *path);
+static void playlist_free(Playlist *pl);
+static const char *basename_ptr(const char *path);
+static TrackMeta fetch_track_meta(const char *path);
+static void mpris_notify_state(Player *p);
+static void flush_text_cache_for_renderer(SDL_Renderer *ren);
+static void free_shuffle_order(Player *p);
+static void rebuild_shuffle_order(Player *p, int keep_track_idx);
+static void stop_decoder(Player *p);
+static void start_track_at(Player *p, int idx, double start_sec);
+static void start_track(Player *p, int idx);
+static bool is_supported_audio_file(const char *path);
+static bool play_external_file_if_supported(Player *p, const char *path);
+static SDL_FRect get_music_folder_btn(int win_w);
+static void format_clock(double sec, char *out, size_t out_sz);
+static ThemePalette resolve_theme_palette(void);
+static void draw_rounded_rect(SDL_Renderer *renderer, const SDL_FRect *rect,
+                              float radius, SDL_Color fill, SDL_Color border,
+                              bool draw_fill, bool draw_outline);
+
+static void get_history_file_path(char *out, size_t out_sz) {
+    const char *state_home = getenv("XDG_STATE_HOME");
+    if (state_home && state_home[0]) {
+        snprintf(out, out_sz, "%s/audioPlayer/history.tsv", state_home);
+        return;
+    }
+    const char *home = getenv("HOME");
+    if (home && home[0]) {
+        snprintf(out, out_sz, "%s/.local/state/audioPlayer/history.tsv", home);
+    } else {
+        out[0] = '\0';
+    }
+}
+
+static void record_track_listened(const char *track_path) {
+    if (!track_path || !track_path[0]) {
+        return;
+    }
+    char hist_path[PATH_MAX];
+    get_history_file_path(hist_path, sizeof(hist_path));
+    if (!hist_path[0]) {
+        return;
+    }
+
+    /* Ensure ~/.local/state and ~/.local/state/audioPlayer exist */
+    char dir_buf[PATH_MAX];
+    snprintf(dir_buf, sizeof(dir_buf), "%s", hist_path);
+    char *slash = strrchr(dir_buf, '/');
+    if (slash) {
+        *slash = '\0';
+        char *parent_slash = strrchr(dir_buf, '/');
+        if (parent_slash) {
+            *parent_slash = '\0';
+            mkdir(dir_buf, 0755);
+            *parent_slash = '/';
+        }
+        mkdir(dir_buf, 0755);
+    }
+
+    char tmp_path[PATH_MAX + 16];
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", hist_path);
+
+    FILE *out = fopen(tmp_path, "w");
+    if (!out) {
+        return;
+    }
+
+    FILE *in = fopen(hist_path, "r");
+    if (in) {
+        char line[PATH_MAX + 64];
+        while (fgets(line, sizeof(line), in)) {
+            char *tab = strchr(line, '\t');
+            if (!tab) {
+                continue;
+            }
+            size_t path_len = (size_t)(tab - line);
+            if (strlen(track_path) == path_len && strncmp(line, track_path, path_len) == 0) {
+                continue; /* Replace existing entry with updated timestamp */
+            }
+            fputs(line, out);
+        }
+        fclose(in);
+    }
+
+    fprintf(out, "%s\t%lld\n", track_path, (long long)time(NULL));
+    fclose(out);
+    rename(tmp_path, hist_path);
+}
+
+static void load_listen_timestamps(Player *p) {
+    if (!p->lib_items || p->lib_count == 0) {
+        return;
+    }
+    for (size_t i = 0; i < p->lib_count; i++) {
+        p->lib_items[i].last_listened = 0;
+    }
+
+    char hist_path[PATH_MAX];
+    get_history_file_path(hist_path, sizeof(hist_path));
+    FILE *f = hist_path[0] ? fopen(hist_path, "r") : NULL;
+    if (!f) {
+        return;
+    }
+
+    char line[PATH_MAX + 64];
+    while (fgets(line, sizeof(line), f)) {
+        char *tab = strchr(line, '\t');
+        if (!tab) {
+            continue;
+        }
+        *tab = '\0';
+        time_t ts = (time_t)strtoll(tab + 1, NULL, 10);
+        for (size_t i = 0; i < p->lib_count; i++) {
+            if (strcmp(p->lib_items[i].path, line) == 0) {
+                p->lib_items[i].last_listened = ts;
+                break;
+            }
+        }
+    }
+    fclose(f);
+}
+
+static int cmp_lib_title_az(const void *a, const void *b) {
+    const MusicLibraryItem *ia = (const MusicLibraryItem *)a;
+    const MusicLibraryItem *ib = (const MusicLibraryItem *)b;
+    return strcasecmp(ia->title, ib->title);
+}
+
+static int cmp_lib_title_za(const void *a, const void *b) {
+    return -cmp_lib_title_az(a, b);
+}
+
+static int cmp_lib_recent(const void *a, const void *b) {
+    const MusicLibraryItem *ia = (const MusicLibraryItem *)a;
+    const MusicLibraryItem *ib = (const MusicLibraryItem *)b;
+    if (ia->last_listened != ib->last_listened) {
+        return (ib->last_listened > ia->last_listened) ? 1 : -1;
+    }
+    return strcasecmp(ia->title, ib->title);
+}
+
+static int cmp_lib_oldest(const void *a, const void *b) {
+    const MusicLibraryItem *ia = (const MusicLibraryItem *)a;
+    const MusicLibraryItem *ib = (const MusicLibraryItem *)b;
+    /* Place unlistened tracks (0) after listened tracks, then oldest timestamp first */
+    if (ia->last_listened == 0 && ib->last_listened != 0) return 1;
+    if (ib->last_listened == 0 && ia->last_listened != 0) return -1;
+    if (ia->last_listened != ib->last_listened) {
+        return (ia->last_listened < ib->last_listened) ? -1 : 1;
+    }
+    return strcasecmp(ia->title, ib->title);
+}
+
+static int cmp_lib_first_added(const void *a, const void *b) {
+    const MusicLibraryItem *ia = (const MusicLibraryItem *)a;
+    const MusicLibraryItem *ib = (const MusicLibraryItem *)b;
+    if (ia->added_at != ib->added_at) {
+        return (ia->added_at < ib->added_at) ? -1 : 1;
+    }
+    return cmp_lib_title_az(a, b);
+}
+
+static int cmp_lib_last_added(const void *a, const void *b) {
+    const MusicLibraryItem *ia = (const MusicLibraryItem *)a;
+    const MusicLibraryItem *ib = (const MusicLibraryItem *)b;
+    if (ia->added_at != ib->added_at) {
+        return (ia->added_at > ib->added_at) ? -1 : 1;
+    }
+    return cmp_lib_title_az(a, b);
+}
+
+static void apply_chooser_sort(Player *p) {
+    if (p->lib_count <= 1) {
+        return;
+    }
+    int (*cmp_fn)(const void *, const void *) = cmp_lib_title_az;
+    switch (p->sort_mode) {
+        case SORT_TITLE_ZA:        cmp_fn = cmp_lib_title_za; break;
+        case SORT_FIRST_ADDED:     cmp_fn = cmp_lib_first_added; break;
+        case SORT_LAST_ADDED:      cmp_fn = cmp_lib_last_added;  break;
+        case SORT_RECENT_LISTENED: cmp_fn = cmp_lib_recent;   break;
+        case SORT_OLDEST_LISTENED: cmp_fn = cmp_lib_oldest;   break;
+        case SORT_TITLE_AZ:
+        default:                   cmp_fn = cmp_lib_title_az; break;
+    }
+    qsort(p->lib_items, p->lib_count, sizeof(MusicLibraryItem), cmp_fn);
+}
+
+static const char *sort_mode_label(ChooserSortMode mode) {
+    switch (mode) {
+        case SORT_TITLE_AZ:        return "Title (A-Z)";
+        case SORT_TITLE_ZA:        return "Title (Z-A)";
+        case SORT_FIRST_ADDED:    return "First Added";
+        case SORT_LAST_ADDED:     return "Last Added";
+        case SORT_RECENT_LISTENED: return "Recently Listened";
+        case SORT_OLDEST_LISTENED: return "Oldest Listened";
+        default:                   return "Title (A-Z)";
+    }
+}
+
+static SDL_FRect get_chooser_sort_btn_rect(int win_w) {
+    float btn_w = 216.0f;
+    float btn_h = 28.0f;
+    SDL_FRect r = {
+        (float)win_w - CHOOSER_PAD - btn_w,
+        CHOOSER_PAD,
+        btn_w,
+        btn_h
+    };
+    return r;
+}
+
+static SDL_FRect get_chooser_sort_item_rect(int win_w, int opt_idx) {
+    SDL_FRect btn = get_chooser_sort_btn_rect(win_w);
+    SDL_FRect r = {
+        btn.x,
+        btn.y + btn.h + 4.0f + (float)opt_idx * 30.0f,
+        btn.w,
+        28.0f
+    };
+    return r;
+}
+
+static SDL_FRect get_chooser_edit_toggle_rect(int win_w) {
+    SDL_FRect sort_btn = get_chooser_sort_btn_rect(win_w);
+    float btn_w = 72.0f;
+    SDL_FRect r = {
+        sort_btn.x - 8.0f - btn_w,
+        sort_btn.y,
+        btn_w,
+        sort_btn.h
+    };
+    return r;
+}
+
+static SDL_FRect get_chooser_download_btn_rect(int win_w) {
+    SDL_FRect edit_btn = get_chooser_edit_toggle_rect(win_w);
+    float btn_w = edit_btn.h;
+    SDL_FRect r = {
+        edit_btn.x - 8.0f - btn_w,
+        edit_btn.y,
+        btn_w,
+        edit_btn.h
+    };
+    return r;
+}
+
+static void start_background_download(Player *p, const char *url) {
+    if (!p || !url || !url[0] || p->download_pid > 0) {
+        return;
+    }
+
+    const char *base = getenv("XDG_MUSIC_DIR");
+    char music_dir[PATH_MAX];
+    if (base && base[0]) {
+        snprintf(music_dir, sizeof(music_dir), "%s", base);
+    } else {
+        const char *home = getenv("HOME");
+        if (!home || !home[0]) return;
+        snprintf(music_dir, sizeof(music_dir), "%s/Music", home);
+    }
+    mkdir(music_dir, 0755);
+
+    char out_tmpl[PATH_MAX + 32];
+    int tmpl_n = snprintf(out_tmpl, sizeof(out_tmpl), "%s/%%(title)s.%%(ext)s", music_dir);
+    if (tmpl_n < 0 || (size_t)tmpl_n >= sizeof(out_tmpl)) {
+        return;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        snprintf(p->download_status, sizeof(p->download_status), "Download failed");
+        return;
+    }
+    if (pid == 0) {
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > STDERR_FILENO) close(devnull);
+        }
+        execlp("yt-dlp", "yt-dlp",
+               "--no-playlist",
+               "-x",
+               "--audio-format", "opus",
+               "--embed-metadata",
+               "-o", out_tmpl,
+               url, (char *)NULL);
+        _exit(127);
+    }
+
+    p->download_pid = pid;
+    snprintf(p->download_status, sizeof(p->download_status), "Downloading...");
+}
+
+static SDL_FRect get_chooser_row_edit_rect(SDL_FRect row_rect) {
+    SDL_FRect r = {
+        row_rect.x + 8.0f,
+        row_rect.y + 4.0f,
+        24.0f,
+        row_rect.h - 8.0f
+    };
+    return r;
+}
+
+static void draw_pencil_icon(SDL_Renderer *ren, SDL_FRect box, SDL_Color color) {
+    float cx = box.x + box.w * 0.5f;
+    float cy = box.y + box.h * 0.5f;
+    SDL_SetRenderDrawColor(ren, color.r, color.g, color.b, color.a);
+    SDL_RenderLine(ren, cx - 5.0f, cy + 5.0f, cx + 4.0f, cy - 4.0f);
+    SDL_RenderLine(ren, cx - 4.0f, cy + 5.0f, cx + 5.0f, cy - 4.0f);
+    SDL_RenderLine(ren, cx - 5.0f, cy + 5.0f, cx - 6.0f, cy + 6.0f);
+    SDL_RenderLine(ren, cx + 3.0f, cy - 5.0f, cx + 6.0f, cy - 2.0f);
+}
+
+static bool save_track_metadata_ffmpeg(Player *p, int lib_idx, const char *new_title, const char *new_artist) {
+    if (!p || lib_idx < 0 || (size_t)lib_idx >= p->lib_count) {
+        return false;
+    }
+
+    MusicLibraryItem *item = &p->lib_items[lib_idx];
+    const char *src_path = item->path;
+    const char *ext = strrchr(src_path, '.');
+    if (!ext) {
+        ext = ".opus";
+    }
+
+    char tmp_path[PATH_MAX + 16];
+    int n = snprintf(tmp_path, sizeof(tmp_path), "%s.meta_tmp%s", src_path, ext);
+    if (n < 0 || (size_t)n >= sizeof(tmp_path)) {
+        return false;
+    }
+
+    char title_arg[300];
+    char artist_arg[300];
+    snprintf(title_arg, sizeof(title_arg), "title=%s", new_title ? new_title : "");
+    snprintf(artist_arg, sizeof(artist_arg), "artist=%s", new_artist ? new_artist : "");
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        return false;
+    }
+    if (pid == 0) {
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > STDERR_FILENO) close(devnull);
+        }
+        execlp("ffmpeg", "ffmpeg", "-y", "-v", "error",
+               "-i", src_path,
+               "-vn", "-c:a", "copy",
+               "-map_metadata", "0",
+               "-map_metadata:s:a", "0:s:a",
+               "-metadata", title_arg,
+               "-metadata", artist_arg,
+               "-metadata:s:a:0", title_arg,
+               "-metadata:s:a:0", artist_arg,
+               tmp_path, (char *)NULL);
+        _exit(127);
+    }
+
+    int status = 0;
+    if (waitpid(pid, &status, 0) < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        unlink(tmp_path);
+        return false;
+    }
+
+    if (rename(tmp_path, src_path) != 0) {
+        unlink(tmp_path);
+        return false;
+    }
+
+    /* Update in-memory chooser item */
+    if (new_title && new_title[0]) {
+        snprintf(item->title, sizeof(item->title), "%.*s", (int)(sizeof(item->title) - 1), new_title);
+    } else {
+        snprintf(item->title, sizeof(item->title), "%.*s", (int)(sizeof(item->title) - 1), basename_ptr(src_path));
+    }
+    snprintf(item->artist, sizeof(item->artist), "%.*s", (int)(sizeof(item->artist) - 1), new_artist ? new_artist : "");
+    struct stat st_after;
+    if (stat(item->path, &st_after) == 0) {
+        item->added_at = st_after.st_mtime;
+    }
+
+    /* Update active track metadata in main player if currently loaded */
+    if (p->track_idx >= 0 && p->track_idx < (int)p->playlist.count &&
+        strcmp(p->playlist.items[p->track_idx], src_path) == 0) {
+        snprintf(p->meta.title, sizeof(p->meta.title), "%.*s", (int)(sizeof(p->meta.title) - 1), item->title);
+        snprintf(p->meta.artist, sizeof(p->meta.artist), "%.*s", (int)(sizeof(p->meta.artist) - 1), item->artist);
+        mpris_notify_state(p);
+    }
+
+    apply_chooser_sort(p);
+    return true;
+}
+
+
+static SDL_FRect get_focus_rect(int win_w, int idx) {
+    if (idx == 0) {
+        return get_music_folder_btn(win_w);
+    }
+
+    static const SDL_FRect bottom_btns[7] = {
+        {24.0f,  108.0f, 68.0f, 40.0f}, /* 1: << */
+        {100.0f, 108.0f, 68.0f, 40.0f}, /* 2: <- */
+        {176.0f, 108.0f, 84.0f, 40.0f}, /* 3: Play/Pause */
+        {268.0f, 108.0f, 68.0f, 40.0f}, /* 4: -> */
+        {344.0f, 108.0f, 68.0f, 40.0f}, /* 5: >> */
+        {420.0f, 108.0f, 92.0f, 40.0f}, /* 6: Shuf */
+        {520.0f, 108.0f, 96.0f, 40.0f}  /* 7: Nerd */
+    };
+    if (idx >= 1 && idx < FOCUS_COUNT) {
+        return bottom_btns[idx - 1];
+    }
+
+    SDL_FRect empty = {0.0f, 0.0f, 0.0f, 0.0f};
+    return empty;
+}
+
+typedef struct {
+    char *path;
+    time_t mtime;
+    int64_t size;
+    char title[256];
+    char artist[256];
+    char duration_str[16];
+} MetaCacheEntry;
+
+typedef struct {
+    MetaCacheEntry *items;
+    size_t count;
+    size_t cap;
+    bool dirty;
+} MetaCache;
+
+static void get_meta_cache_path(char *out, size_t out_sz) {
+    const char *cache_home = getenv("XDG_CACHE_HOME");
+    if (cache_home && cache_home[0]) {
+        snprintf(out, out_sz, "%s/audioPlayer/lib_meta.tsv", cache_home);
+        return;
+    }
+    const char *home = getenv("HOME");
+    if (home && home[0]) {
+        snprintf(out, out_sz, "%s/.cache/audioPlayer/lib_meta.tsv", home);
+    } else if (out_sz > 0) {
+        out[0] = '\0';
+    }
+}
+
+static void sanitize_tsv_field(const char *in, char *out, size_t out_sz) {
+    size_t j = 0;
+    for (size_t i = 0; in && in[i] != '\0' && j + 1 < out_sz; i++) {
+        char c = in[i];
+        if (c == '\t' || c == '\n' || c == '\r') {
+            c = ' ';
+        }
+        out[j++] = c;
+    }
+    out[j] = '\0';
+}
+
+static int cmp_meta_cache_entry(const void *a, const void *b) {
+    const MetaCacheEntry *ea = (const MetaCacheEntry *)a;
+    const MetaCacheEntry *eb = (const MetaCacheEntry *)b;
+    return strcmp(ea->path, eb->path);
+}
+
+static void load_meta_cache(MetaCache *mc) {
+    memset(mc, 0, sizeof(*mc));
+    char cache_path[PATH_MAX];
+    get_meta_cache_path(cache_path, sizeof(cache_path));
+    if (!cache_path[0]) return;
+
+    FILE *f = fopen(cache_path, "r");
+    if (!f) return;
+
+    char line[PATH_MAX + 600];
+    while (fgets(line, sizeof(line), f)) {
+        size_t len = strlen(line);
+        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) {
+            line[--len] = '\0';
+        }
+        char *t1 = strchr(line, '\t');
+        if (!t1) continue;
+        *t1 = '\0';
+
+        char *t2 = strchr(t1 + 1, '\t');
+        if (!t2) continue;
+        *t2 = '\0';
+
+        char *t3 = strchr(t2 + 1, '\t');
+        if (!t3) continue;
+        *t3 = '\0';
+
+        char *t4 = strchr(t3 + 1, '\t');
+        if (!t4) continue;
+        *t4 = '\0';
+
+        char *t5 = strchr(t4 + 1, '\t');
+        if (!t5) continue;
+        *t5 = '\0';
+
+        if (mc->count == mc->cap) {
+            size_t next_cap = (mc->cap == 0) ? 128 : mc->cap * 2;
+            MetaCacheEntry *grown = realloc(mc->items, next_cap * sizeof(MetaCacheEntry));
+            if (!grown) break;
+            mc->items = grown;
+            mc->cap = next_cap;
+        }
+
+        MetaCacheEntry *e = &mc->items[mc->count];
+        memset(e, 0, sizeof(*e));
+        e->path = strdup(line);
+        if (!e->path) continue;
+        e->mtime = (time_t)strtoll(t1 + 1, NULL, 10);
+        e->size = (int64_t)strtoll(t2 + 1, NULL, 10);
+        snprintf(e->title, sizeof(e->title), "%s", t3 + 1);
+        snprintf(e->artist, sizeof(e->artist), "%s", t4 + 1);
+        snprintf(e->duration_str, sizeof(e->duration_str), "%s", t5 + 1);
+        mc->count++;
+    }
+    fclose(f);
+
+    if (mc->count > 1) {
+        qsort(mc->items, mc->count, sizeof(MetaCacheEntry), cmp_meta_cache_entry);
+    }
+}
+
+static const MetaCacheEntry *lookup_meta_cache(const MetaCache *mc, const char *path, time_t mtime, int64_t size) {
+    if (!mc || mc->count == 0) return NULL;
+    MetaCacheEntry key;
+    key.path = (char *)path;
+    MetaCacheEntry *found = bsearch(&key, mc->items, mc->count, sizeof(MetaCacheEntry), cmp_meta_cache_entry);
+    if (found && found->mtime == mtime && found->size == size) {
+        return found;
+    }
+    return NULL;
+}
+
+static void save_meta_cache_from_library(const Player *p) {
+    char cache_path[PATH_MAX];
+    get_meta_cache_path(cache_path, sizeof(cache_path));
+    if (!cache_path[0]) return;
+
+    char dir_path[PATH_MAX];
+    snprintf(dir_path, sizeof(dir_path), "%s", cache_path);
+    char *slash = strrchr(dir_path, '/');
+    if (slash) {
+        *slash = '\0';
+        mkdir(dir_path, 0755);
+    }
+
+    char tmp_path[PATH_MAX];
+    int n = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", cache_path);
+    if (n < 0 || (size_t)n >= sizeof(tmp_path)) return;
+
+    FILE *out = fopen(tmp_path, "w");
+    if (!out) return;
+
+    char clean_path[PATH_MAX], clean_title[256], clean_artist[256], clean_dur[32];
+    for (size_t i = 0; i < p->lib_count; i++) {
+        struct stat st;
+        if (stat(p->lib_items[i].path, &st) != 0) continue;
+        sanitize_tsv_field(p->lib_items[i].path, clean_path, sizeof(clean_path));
+        sanitize_tsv_field(p->lib_items[i].title, clean_title, sizeof(clean_title));
+        sanitize_tsv_field(p->lib_items[i].artist, clean_artist, sizeof(clean_artist));
+        sanitize_tsv_field(p->lib_items[i].duration_str, clean_dur, sizeof(clean_dur));
+        fprintf(out, "%s\t%lld\t%lld\t%s\t%s\t%s\n",
+                clean_path, (long long)st.st_mtime, (long long)st.st_size,
+                clean_title, clean_artist, clean_dur);
+    }
+    fclose(out);
+    rename(tmp_path, cache_path);
+}
+
+static void free_meta_cache(MetaCache *mc) {
+    for (size_t i = 0; i < mc->count; i++) {
+        free(mc->items[i].path);
+    }
+    free(mc->items);
+    mc->items = NULL;
+    mc->count = 0;
+    mc->cap = 0;
+}
+
+static void free_music_library(Player *p) {
+    for (size_t i = 0; i < p->lib_count; i++) {
+        free(p->lib_items[i].path);
+    }
+    free(p->lib_items);
+    p->lib_items = NULL;
+    p->lib_count = 0;
+    p->lib_cap = 0;
+    p->lib_scroll_offset = 0;
+    p->lib_hover_idx = -1;
+}
+
+static int cmp_lib_item(const void *a, const void *b) {
+    const MusicLibraryItem *ia = (const MusicLibraryItem *)a;
+    const MusicLibraryItem *ib = (const MusicLibraryItem *)b;
+    return strcasecmp(ia->title, ib->title);
+}
+
+static void scan_music_dir_recursive(Player *p, const char *dir_path, MetaCache *mc) {
+    DIR *dir = opendir(dir_path);
+    if (!dir) {
+        return;
+    }
+
+    struct dirent *ent;
+    while ((ent = readdir(dir)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
+            continue;
+        }
+
+        char full[PATH_MAX];
+        int n = snprintf(full, sizeof(full), "%s/%s", dir_path, ent->d_name);
+        if (n < 0 || (size_t)n >= sizeof(full)) {
+            continue;
+        }
+
+        struct stat st;
+        if (stat(full, &st) != 0) {
+            continue;
+        }
+
+        if (S_ISDIR(st.st_mode)) {
+            scan_music_dir_recursive(p, full, mc);
+        } else if (S_ISREG(st.st_mode) && is_supported_audio_file(ent->d_name)) {
+            if (p->lib_count == p->lib_cap) {
+                size_t next_cap = (p->lib_cap == 0) ? 64 : p->lib_cap * 2;
+                MusicLibraryItem *grown = realloc(p->lib_items, next_cap * sizeof(MusicLibraryItem));
+                if (!grown) {
+                    continue;
+                }
+                p->lib_items = grown;
+                p->lib_cap = next_cap;
+            }
+
+            MusicLibraryItem *item = &p->lib_items[p->lib_count];
+            memset(item, 0, sizeof(*item));
+            item->path = strdup(full);
+            if (!item->path) {
+                continue;
+            }
+            item->added_at = st.st_mtime;
+
+            const MetaCacheEntry *cached = lookup_meta_cache(mc, full, st.st_mtime, (int64_t)st.st_size);
+            if (cached) {
+                snprintf(item->title, sizeof(item->title), "%s", cached->title);
+                snprintf(item->artist, sizeof(item->artist), "%s", cached->artist);
+                snprintf(item->duration_str, sizeof(item->duration_str), "%s", cached->duration_str);
+            } else {
+                TrackMeta meta = fetch_track_meta(full);
+                if (meta.title[0] != '\0') {
+                    snprintf(item->title, sizeof(item->title), "%s", meta.title);
+                } else {
+                    snprintf(item->title, sizeof(item->title), "%.*s", (int)(sizeof(item->title) - 1), basename_ptr(full));
+                }
+                snprintf(item->artist, sizeof(item->artist), "%s", meta.artist);
+                format_clock(meta.duration_sec, item->duration_str, sizeof(item->duration_str));
+                if (mc) mc->dirty = true;
+            }
+
+            p->lib_count++;
+        }
+    }
+
+    closedir(dir);
+}
+
+static void refresh_music_library(Player *p) {
+    free_music_library(p);
+
+    const char *base = getenv("XDG_MUSIC_DIR");
+    char fallback[PATH_MAX];
+    if (!base || !base[0]) {
+        const char *home = getenv("HOME");
+        if (!home || !home[0]) {
+            return;
+        }
+        snprintf(fallback, sizeof(fallback), "%s/Music", home);
+        base = fallback;
+    }
+
+    MetaCache mc;
+    load_meta_cache(&mc);
+    scan_music_dir_recursive(p, base, &mc);
+    if (mc.dirty || p->lib_count != mc.count) {
+        save_meta_cache_from_library(p);
+    }
+    free_meta_cache(&mc);
+
+    if (p->lib_count > 1) {
+        qsort(p->lib_items, p->lib_count, sizeof(MusicLibraryItem), cmp_lib_item);
+    }
+
+    load_listen_timestamps(p);
+    apply_chooser_sort(p);
+}
+
+static void close_music_chooser(Player *p) {
+    if (p->chooser_ren) {
+        flush_text_cache_for_renderer(p->chooser_ren);
+        SDL_DestroyRenderer(p->chooser_ren);
+        p->chooser_ren = NULL;
+    }
+    if (p->chooser_win) {
+        SDL_DestroyWindow(p->chooser_win);
+        p->chooser_win = NULL;
+    }
+    p->chooser_win_id = 0;
+    p->lib_hover_idx = -1;
+}
+
+static void open_music_chooser(Player *p) {
+    if (p->chooser_win) {
+        SDL_RaiseWindow(p->chooser_win);
+        return;
+    }
+
+    refresh_music_library(p);
+
+    p->chooser_win = SDL_CreateWindow("Select Music", CHOOSER_W, CHOOSER_H, SDL_WINDOW_UTILITY);
+    if (!p->chooser_win) {
+        return;
+    }
+    SDL_SetWindowParent(p->chooser_win, p->window);
+    SDL_SetWindowMinimumSize(p->chooser_win, CHOOSER_W, CHOOSER_H);
+    SDL_SetWindowMaximumSize(p->chooser_win, CHOOSER_W, CHOOSER_H);
+
+    p->chooser_ren = SDL_CreateRenderer(p->chooser_win, NULL);
+    if (!p->chooser_ren) {
+        SDL_DestroyWindow(p->chooser_win);
+        p->chooser_win = NULL;
+        return;
+    }
+
+    p->chooser_win_id = SDL_GetWindowID(p->chooser_win);
+    p->chooser_focus_visible = false;
+    p->sort_menu_open = false;
+    p->sort_menu_hover = -1;
+    p->lib_offset = 0;
+    p->lib_selected_idx = (p->lib_count > 0) ? 0 : -1;
+
+    if (p->lib_count > 0 && p->track_idx >= 0 && p->track_idx < (int)p->playlist.count) {
+        for (size_t i = 0; i < p->lib_count; i++) {
+            if (strcmp(p->lib_items[i].path, p->playlist.items[p->track_idx]) == 0) {
+                p->lib_selected_idx = (int)i;
+                break;
+            }
+        }
+        if (p->lib_selected_idx >= CHOOSER_VISIBLE_ROWS) {
+            p->lib_offset = p->lib_selected_idx - CHOOSER_VISIBLE_ROWS + 1;
+        }
+    }
+
+    SDL_ShowWindow(p->chooser_win);
+}
+
+#define TEXT_CACHE_CAP 64
+
+typedef struct {
+    SDL_Renderer *ren;
+    TTF_Font *font;
+    uint32_t rgba;
+    char text[280];
+    SDL_Texture *tex;
+    float w;
+    float h;
+    uint64_t last_used;
+} TextCacheSlot;
+
+static TextCacheSlot g_text_cache[TEXT_CACHE_CAP];
+static uint64_t g_text_cache_clock = 0;
+
+static void flush_text_cache_for_renderer(SDL_Renderer *ren) {
+    for (int i = 0; i < TEXT_CACHE_CAP; i++) {
+        if (g_text_cache[i].tex && (!ren || g_text_cache[i].ren == ren)) {
+            SDL_DestroyTexture(g_text_cache[i].tex);
+            memset(&g_text_cache[i], 0, sizeof(g_text_cache[i]));
+        }
+    }
+}
+
+static void draw_text_on_renderer(SDL_Renderer *ren, TTF_Font *font,
+                                  float x, float y, const char *text, SDL_Color color) {
+    if (!ren || !text || !text[0]) {
+        return;
+    }
+    if (font) {
+        uint32_t rgba = ((uint32_t)color.r << 24) | ((uint32_t)color.g << 16) |
+                        ((uint32_t)color.b << 8)  | (uint32_t)color.a;
+        g_text_cache_clock++;
+
+        if (strlen(text) < sizeof(g_text_cache[0].text)) {
+            int empty_idx = -1;
+            int lru_idx = 0;
+            uint64_t oldest_tick = UINT64_MAX;
+
+            for (int i = 0; i < TEXT_CACHE_CAP; i++) {
+                if (g_text_cache[i].tex) {
+                    if (g_text_cache[i].ren == ren &&
+                        g_text_cache[i].font == font &&
+                        g_text_cache[i].rgba == rgba &&
+                        strcmp(g_text_cache[i].text, text) == 0) {
+                        g_text_cache[i].last_used = g_text_cache_clock;
+                        SDL_FRect dst = {x, y, g_text_cache[i].w, g_text_cache[i].h};
+                        SDL_RenderTexture(ren, g_text_cache[i].tex, NULL, &dst);
+                        return;
+                    }
+                    if (g_text_cache[i].last_used < oldest_tick) {
+                        oldest_tick = g_text_cache[i].last_used;
+                        lru_idx = i;
+                    }
+                } else if (empty_idx < 0) {
+                    empty_idx = i;
+                }
+            }
+
+            SDL_Surface *surf = TTF_RenderText_Blended(font, text, 0, color);
+            if (surf) {
+                SDL_Texture *tex = SDL_CreateTextureFromSurface(ren, surf);
+                SDL_DestroySurface(surf);
+                if (tex) {
+                    int slot = (empty_idx >= 0) ? empty_idx : lru_idx;
+                    if (g_text_cache[slot].tex) {
+                        SDL_DestroyTexture(g_text_cache[slot].tex);
+                    }
+                    float w = 0.0f, h = 0.0f;
+                    SDL_GetTextureSize(tex, &w, &h);
+                    g_text_cache[slot].ren = ren;
+                    g_text_cache[slot].font = font;
+                    g_text_cache[slot].rgba = rgba;
+                    snprintf(g_text_cache[slot].text, sizeof(g_text_cache[slot].text), "%s", text);
+                    g_text_cache[slot].tex = tex;
+                    g_text_cache[slot].w = w;
+                    g_text_cache[slot].h = h;
+                    g_text_cache[slot].last_used = g_text_cache_clock;
+
+                    SDL_FRect dst = {x, y, w, h};
+                    SDL_RenderTexture(ren, tex, NULL, &dst);
+                    return;
+                }
+            }
+        } else {
+            SDL_Surface *surf = TTF_RenderText_Blended(font, text, 0, color);
+            if (surf) {
+                SDL_Texture *tex = SDL_CreateTextureFromSurface(ren, surf);
+                SDL_DestroySurface(surf);
+                if (tex) {
+                    float w = 0.0f, h = 0.0f;
+                    SDL_GetTextureSize(tex, &w, &h);
+                    SDL_FRect dst = {x, y, w, h};
+                    SDL_RenderTexture(ren, tex, NULL, &dst);
+                    SDL_DestroyTexture(tex);
+                    return;
+                }
+            }
+        }
+    }
+    SDL_SetRenderDrawColor(ren, color.r, color.g, color.b, color.a);
+    SDL_RenderDebugText(ren, x, y, text);
+}
+
+typedef struct {
+    const char *key_label;
+    const char *desc;
+} ShortcutItem;
+
+static const ShortcutItem MAIN_SHORTCUTS[] = {
+    {"Space",     "Toggle keyboard focus outline"},
+    {"Tab",       "Cycle focus across controls"},
+    {"Enter",     "Activate focused control"},
+    {"Left/Right","Seek -10s / +10s"},
+    {"Up/Down",   "Next / Previous track"},
+    {"I",         "Toggle audio codec & file info"},
+    {"/",         "Toggle this keybindings panel"},
+    {"Q / Esc",   "Quit audioPlayer"}
+};
+#define MAIN_SHORTCUT_COUNT ((int)(sizeof(MAIN_SHORTCUTS) / sizeof(MAIN_SHORTCUTS[0])))
+
+static const ShortcutItem CHOOSER_SHORTCUTS[] = {
+    {"Tab",       "Cycle focus across buttons & tracks"},
+    {"Up / Down", "Move selection up / down"},
+    {"Enter",     "Play selected track"},
+    {"E",         "Toggle edit metadata mode"},
+    {"/",         "Toggle this keybindings panel"},
+    {"Esc",       "Close menu or chooser"}
+};
+#define CHOOSER_SHORTCUT_COUNT ((int)(sizeof(CHOOSER_SHORTCUTS) / sizeof(CHOOSER_SHORTCUTS[0])))
+
+static void get_shortcut_btn_rects(int win_w, float panel_top_y, int count, SDL_FRect out_rects[16]) {
+    int cols = 4;
+    float side_pad = 24.0f;
+    float gap_x = 10.0f;
+    float gap_y = 10.0f;
+    float btn_h = 32.0f;
+    float start_y = panel_top_y + 38.0f;
+    float btn_w = ((float)win_w - 2.0f * side_pad - (float)(cols - 1) * gap_x) / (float)cols;
+
+    for (int i = 0; i < count && i < 16; i++) {
+        int row = i / cols;
+        int col = i % cols;
+        out_rects[i].x = side_pad + (float)col * (btn_w + gap_x);
+        out_rects[i].y = start_y + (float)row * (btn_h + gap_y);
+        out_rects[i].w = btn_w;
+        out_rects[i].h = btn_h;
+    }
+}
+
+static void render_shortcuts_panel(SDL_Renderer *ren, TTF_Font *font, ThemePalette th,
+                                   int win_w, float panel_top_y,
+                                   const ShortcutItem *items, int count, int hover_idx) {
+    SDL_SetRenderDrawColor(ren, th.border.r, th.border.g, th.border.b, th.border.a);
+    SDL_RenderLine(ren, 24.0f, panel_top_y + 4.0f, (float)win_w - 24.0f, panel_top_y + 4.0f);
+
+    draw_text_on_renderer(ren, font, 24.0f, panel_top_y + 12.0f,
+                          "Keyboard Shortcuts (Hover for Details | / to Close)", th.text_secondary);
+
+    SDL_FRect rects[16];
+    get_shortcut_btn_rects(win_w, panel_top_y, count, rects);
+
+    for (int i = 0; i < count; i++) {
+        bool is_active = (i == hover_idx);
+        draw_rounded_rect(ren, &rects[i], 6.0f,
+                          is_active ? th.active_btn : th.surface,
+                          is_active ? th.knob : th.border, true, true);
+
+        float tw = (float)(strlen(items[i].key_label) * 8);
+        float th_px = 14.0f;
+        if (font) {
+            int w = 0, h = 0;
+            if (TTF_GetStringSize(font, items[i].key_label, 0, &w, &h)) {
+                tw = (float)w;
+                th_px = (float)h;
+            }
+        }
+        draw_text_on_renderer(ren, font,
+                              rects[i].x + (rects[i].w - tw) * 0.5f,
+                              rects[i].y + (rects[i].h - th_px) * 0.5f,
+                              items[i].key_label, th.text_primary);
+    }
+
+    if (hover_idx >= 0 && hover_idx < count) {
+        const char *desc = items[hover_idx].desc;
+        float dw = (float)(strlen(desc) * 8);
+        float dh = 14.0f;
+        if (font) {
+            int w = 0, h = 0;
+            if (TTF_GetStringSize(font, desc, 0, &w, &h)) {
+                dw = (float)w;
+                dh = (float)h;
+            }
+        }
+        float pop_w = dw + 20.0f;
+        float pop_h = dh + 14.0f;
+        float pop_x = rects[hover_idx].x + (rects[hover_idx].w - pop_w) * 0.5f;
+        if (pop_x < 12.0f) pop_x = 12.0f;
+        if (pop_x + pop_w > (float)win_w - 12.0f) pop_x = (float)win_w - 12.0f - pop_w;
+        float pop_y = rects[hover_idx].y - pop_h - 6.0f;
+
+        SDL_FRect pop_rect = {pop_x, pop_y, pop_w, pop_h};
+        draw_rounded_rect(ren, &pop_rect, 7.0f, th.bg, th.knob, true, true);
+        draw_text_on_renderer(ren, font,
+                              pop_rect.x + (pop_rect.w - dw) * 0.5f,
+                              pop_rect.y + (pop_rect.h - dh) * 0.5f,
+                              desc, th.text_primary);
+    }
+}
+
+static void render_music_chooser(Player *p) {
+    if (!p->chooser_win || !p->chooser_ren) {
+        return;
+    }
+
+    int win_w = CHOOSER_W;
+    int win_h = CHOOSER_H;
+    SDL_GetWindowSize(p->chooser_win, &win_w, &win_h);
+
+
+    ThemePalette th = resolve_theme_palette();
+    SDL_SetRenderDrawColor(p->chooser_ren, th.bg.r, th.bg.g, th.bg.b, th.bg.a);
+    SDL_RenderClear(p->chooser_ren);
+
+    /* Top-left: total songs count + download status */
+    char count_str[220];
+    if (p->download_status[0] != 0) {
+        snprintf(count_str, sizeof(count_str), "%zu %s | %s",
+                 p->lib_count, (p->lib_count == 1) ? "song" : "songs", p->download_status);
+    } else {
+        snprintf(count_str, sizeof(count_str), "%zu %s",
+                 p->lib_count, (p->lib_count == 1) ? "song" : "songs");
+    }
+    draw_text_on_renderer(p->chooser_ren, p->font, CHOOSER_PAD, CHOOSER_PAD + 6.0f,
+                          count_str, th.text_secondary);
+
+    /* Top-right: Download button */
+    bool dl_focused = (p->chooser_focus_visible && p->lib_selected_idx == -4);
+    SDL_FRect dl_btn = get_chooser_download_btn_rect(win_w);
+    draw_rounded_rect(p->chooser_ren, &dl_btn, 6.0f,
+                      (p->download_pid > 0 || p->download_modal_open) ? th.active_btn : th.surface,
+                      dl_focused ? th.knob : th.border, true, true);
+    if (dl_focused) {
+        SDL_FRect r_out = {dl_btn.x - 2.0f, dl_btn.y - 2.0f, dl_btn.w + 4.0f, dl_btn.h + 4.0f};
+        draw_rounded_rect(p->chooser_ren, &r_out, 7.0f, th.surface, th.knob, false, true);
+    }
+    draw_text_on_renderer(p->chooser_ren, p->font, dl_btn.x + 10.0f, dl_btn.y + 4.0f,
+                          (p->download_pid > 0) ? "..." : "+", th.text_primary);
+
+    /* Top-right: Edit toggle */
+    bool edit_focused = (p->chooser_focus_visible && p->lib_selected_idx == -2);
+    SDL_FRect edit_btn = get_chooser_edit_toggle_rect(win_w);
+    draw_rounded_rect(p->chooser_ren, &edit_btn, 6.0f,
+                      p->chooser_edit_mode ? th.active_btn : th.surface,
+                      edit_focused ? th.knob : th.border, true, true);
+    if (edit_focused) {
+        SDL_FRect r_out = {edit_btn.x - 2.0f, edit_btn.y - 2.0f, edit_btn.w + 2.0f, edit_btn.h + 4.0f};
+        draw_rounded_rect(p->chooser_ren, &r_out, 7.0f, th.surface, th.knob, false, true);
+    }
+    draw_text_on_renderer(p->chooser_ren, p->font, edit_btn.x + 20.0f, edit_btn.y + 6.0f,
+                          "Edit", th.text_primary);
+
+    /* Top-right: Sort By button */
+    bool sort_focused = (p->chooser_focus_visible && p->lib_selected_idx == -3);
+    SDL_FRect sort_btn = get_chooser_sort_btn_rect(win_w);
+    draw_rounded_rect(p->chooser_ren, &sort_btn, 6.0f,
+                      p->sort_menu_open ? th.active_btn : th.surface,
+                      sort_focused ? th.knob : th.border, true, true);
+    if (sort_focused) {
+        SDL_FRect r_out = {sort_btn.x - 2.0f, sort_btn.y - 2.0f, sort_btn.w + 4.0f, sort_btn.h + 4.0f};
+        draw_rounded_rect(p->chooser_ren, &r_out, 7.0f, th.surface, th.knob, false, true);
+    }
+
+    char sort_btn_label[64];
+    snprintf(sort_btn_label, sizeof(sort_btn_label), "Sort: %s %s",
+             sort_mode_label(p->sort_mode), p->sort_menu_open ? "^" : "v");
+    draw_text_on_renderer(p->chooser_ren, p->font, sort_btn.x + 10.0f, sort_btn.y + 6.0f,
+                          sort_btn_label, th.text_primary);
+
+    if (p->lib_count == 0) {
+        draw_text_on_renderer(p->chooser_ren, p->font, CHOOSER_PAD, CHOOSER_LIST_TOP,
+                              "No supported audio files found in ~/Music", th.text_secondary);
+    } else {
+        for (int slot = 0; slot < CHOOSER_VISIBLE_ROWS; slot++) {
+            int idx = p->lib_offset + slot;
+            if (idx < 0 || (size_t)idx >= p->lib_count) {
+                break;
+            }
+
+            const MusicLibraryItem *item = &p->lib_items[idx];
+            float ry = CHOOSER_LIST_TOP + (float)slot * CHOOSER_ROW_H;
+            SDL_FRect row_rect = {CHOOSER_PAD, ry, (float)win_w - 2.0f * CHOOSER_PAD, CHOOSER_ROW_H - 4.0f};
+
+            bool is_current = (p->track_idx >= 0 && p->track_idx < (int)p->playlist.count &&
+                               strcmp(p->playlist.items[p->track_idx], item->path) == 0);
+            bool is_selected = (idx == p->lib_selected_idx);
+
+            if (is_current || is_selected) {
+                SDL_Color fill = is_current ? th.active_btn : th.surface;
+                draw_rounded_rect(p->chooser_ren, &row_rect, 6.0f, fill, th.border, true, is_current);
+            }
+
+            if (is_selected && p->chooser_focus_visible) {
+                SDL_FRect outer_ring = {row_rect.x - 2.0f, row_rect.y - 2.0f, row_rect.w + 4.0f, row_rect.h + 4.0f};
+                SDL_FRect inner_ring = {row_rect.x - 1.0f, row_rect.y - 1.0f, row_rect.w + 2.0f, row_rect.h + 2.0f};
+                draw_rounded_rect(p->chooser_ren, &outer_ring, 7.0f, th.surface, th.knob, false, true);
+                draw_rounded_rect(p->chooser_ren, &inner_ring, 6.0f, th.surface, th.knob, false, true);
+            }
+            char right_str[300];
+            if (item->artist[0] != '\0') {
+                snprintf(right_str, sizeof(right_str), "%s - %s", item->artist, item->duration_str);
+            } else {
+                snprintf(right_str, sizeof(right_str), "%s", item->duration_str);
+            }
+
+            float rw = 0.0f, rh = 0.0f;
+            float lh = 14.0f;
+            if (p->font) {
+                int w = 0, h = 0;
+                if (TTF_GetStringSize(p->font, right_str, 0, &w, &h)) {
+                    rw = (float)w;
+                    rh = (float)h;
+                }
+                if (TTF_GetStringSize(p->font, item->title, 0, &w, &h)) {
+                    lh = (float)h;
+                }
+            }
+            if (rw <= 0.0f) {
+                rw = (float)(strlen(right_str) * 8);
+                rh = 8.0f;
+            }
+
+            float right_x = row_rect.x + row_rect.w - 12.0f - rw;
+            float left_x = row_rect.x + 12.0f;
+            if (p->chooser_edit_mode) {
+                SDL_FRect pencil_rect = get_chooser_row_edit_rect(row_rect);
+                draw_rounded_rect(p->chooser_ren, &pencil_rect, 5.0f, th.surface, th.border, true, true);
+                draw_pencil_icon(p->chooser_ren, pencil_rect, th.text_primary);
+                left_x = pencil_rect.x + pencil_rect.w + 10.0f;
+            }
+
+            int max_title_w = (int)(right_x - left_x - 16.0f);
+            if (max_title_w > 16) {
+                SDL_Rect title_clip = {(int)left_x, (int)row_rect.y, max_title_w, (int)row_rect.h};
+                SDL_SetRenderClipRect(p->chooser_ren, &title_clip);
+                draw_text_on_renderer(p->chooser_ren, p->font, left_x,
+                                      row_rect.y + (row_rect.h - lh) * 0.5f,
+                                      item->title, th.text_primary);
+                SDL_SetRenderClipRect(p->chooser_ren, NULL);
+            }
+
+            draw_text_on_renderer(p->chooser_ren, p->font, right_x,
+                                  row_rect.y + (row_rect.h - rh) * 0.5f,
+                                  right_str, th.text_secondary);
+        }
+		}
+    if (p->sort_menu_open) {
+        SDL_FRect menu_bg = {
+            sort_btn.x - 4.0f,
+            sort_btn.y + sort_btn.h + 1.0f,
+            sort_btn.w + 8.0f,
+            (float)SORT_MODE_COUNT * 30.0f + 4.0f
+        };
+        draw_rounded_rect(p->chooser_ren, &menu_bg, 8.0f, th.bg, th.border, true, true);
+
+        for (int i = 0; i < SORT_MODE_COUNT; i++) {
+            SDL_FRect opt_r = get_chooser_sort_item_rect(win_w, i);
+            bool active = ((int)p->sort_mode == i);
+            bool hovered = (p->sort_menu_hover == i);
+            if (active || hovered) {
+                draw_rounded_rect(p->chooser_ren, &opt_r, 6.0f,
+                                  active ? th.active_btn : th.surface,
+                                  th.border, true, active);
+            }
+            draw_text_on_renderer(p->chooser_ren, p->font, opt_r.x + 10.0f, opt_r.y + 6.0f,
+                                  sort_mode_label((ChooserSortMode)i),
+                                  active ? th.text_primary : th.text_secondary);
+        }
+    }
+
+    if (p->meta_editor_open) {
+        SDL_FRect dim = {0.0f, 0.0f, (float)win_w, (float)win_h};
+        SDL_SetRenderDrawBlendMode(p->chooser_ren, SDL_BLENDMODE_BLEND);
+        SDL_SetRenderDrawColor(p->chooser_ren, 0, 0, 0, 150);
+        SDL_RenderFillRect(p->chooser_ren, &dim);
+
+        SDL_FRect modal = {70.0f, 105.0f, (float)win_w - 140.0f, 195.0f};
+        draw_rounded_rect(p->chooser_ren, &modal, 10.0f, th.bg, th.knob, true, true);
+
+        draw_text_on_renderer(p->chooser_ren, p->font, modal.x + 18.0f, modal.y + 14.0f,
+                              "Edit Metadata (Tab: Field | Enter: Save | Esc: Cancel)",
+                              th.text_secondary);
+
+        SDL_FRect title_box  = {modal.x + 18.0f, modal.y + 48.0f, modal.w - 36.0f, 34.0f};
+        SDL_FRect artist_box = {modal.x + 18.0f, modal.y + 98.0f, modal.w - 36.0f, 34.0f};
+
+        draw_rounded_rect(p->chooser_ren, &title_box, 6.0f, th.surface,
+                          (p->meta_edit_field == 0) ? th.knob : th.border, true, true);
+        draw_rounded_rect(p->chooser_ren, &artist_box, 6.0f, th.surface,
+                          (p->meta_edit_field == 1) ? th.knob : th.border, true, true);
+
+				int t_len = (int)strlen(p->meta_edit_title);
+        int a_len = (int)strlen(p->meta_edit_artist);
+        int cur = p->meta_edit_cursor;
+        if (cur < 0) cur = 0;
+
+        char t_disp[300], a_disp[300];
+        if (p->meta_edit_field == 0) {
+            if (cur > t_len) cur = t_len;
+            snprintf(t_disp, sizeof(t_disp), "Title:  %.*s|%s", cur, p->meta_edit_title, p->meta_edit_title + cur);
+            snprintf(a_disp, sizeof(a_disp), "Artist: %s", p->meta_edit_artist);
+        } else {
+            if (cur > a_len) cur = a_len;
+            snprintf(t_disp, sizeof(t_disp), "Title:  %s", p->meta_edit_title);
+            snprintf(a_disp, sizeof(a_disp), "Artist: %.*s|%s", cur, p->meta_edit_artist, p->meta_edit_artist + cur);
+        }
+
+        SDL_Rect t_clip = {(int)title_box.x + 8, (int)title_box.y, (int)title_box.w - 16, (int)title_box.h};
+        SDL_SetRenderClipRect(p->chooser_ren, &t_clip);
+        draw_text_on_renderer(p->chooser_ren, p->font, title_box.x + 10.0f, title_box.y + 9.0f,
+                              t_disp, th.text_primary);
+        SDL_SetRenderClipRect(p->chooser_ren, NULL);
+
+        SDL_Rect a_clip = {(int)artist_box.x + 8, (int)artist_box.y, (int)artist_box.w - 16, (int)artist_box.h};
+        SDL_SetRenderClipRect(p->chooser_ren, &a_clip);
+        draw_text_on_renderer(p->chooser_ren, p->font, artist_box.x + 10.0f, artist_box.y + 9.0f,
+                              a_disp, th.text_primary);
+        SDL_SetRenderClipRect(p->chooser_ren, NULL);
+
+
+        SDL_FRect save_btn   = {modal.x + 18.0f, modal.y + 146.0f, 90.0f, 32.0f};
+        SDL_FRect cancel_btn = {save_btn.x + save_btn.w + 10.0f, modal.y + 146.0f, 96.0f, 32.0f};
+        draw_rounded_rect(p->chooser_ren, &save_btn, 6.0f, th.active_btn, th.border, true, true);
+        draw_rounded_rect(p->chooser_ren, &cancel_btn, 6.0f, th.surface, th.border, true, true);
+        draw_text_on_renderer(p->chooser_ren, p->font, save_btn.x + 24.0f, save_btn.y + 8.0f, "Save", th.text_primary);
+        draw_text_on_renderer(p->chooser_ren, p->font, cancel_btn.x + 18.0f, cancel_btn.y + 8.0f, "Cancel", th.text_secondary);
+    }
+
+    if (p->chooser_show_shortcuts) {
+        render_shortcuts_panel(p->chooser_ren, p->font, th, win_w, (float)CHOOSER_H - 4.0f,
+                               CHOOSER_SHORTCUTS, CHOOSER_SHORTCUT_COUNT,
+                               p->chooser_shortcut_hover_idx);
+    }
+
+    if (p->download_modal_open) {
+        float pop_w = 340.0f;
+        float pop_h = 84.0f;
+        float pop_x = dl_btn.x;
+        if (pop_x + pop_w > (float)win_w - CHOOSER_PAD) {
+            pop_x = (float)win_w - CHOOSER_PAD - pop_w;
+        }
+        if (pop_x < CHOOSER_PAD) {
+            pop_x = CHOOSER_PAD;
+        }
+        SDL_FRect pop = {pop_x, dl_btn.y + dl_btn.h + 4.0f, pop_w, pop_h};
+        draw_rounded_rect(p->chooser_ren, &pop, 8.0f, th.bg, th.knob, true, true);
+
+        draw_text_on_renderer(p->chooser_ren, p->font, pop.x + 12.0f, pop.y + 10.0f,
+                              "Enter a URL to download: ", th.text_secondary);
+
+        SDL_FRect url_box = {pop.x + 12.0f, pop.y + 34.0f, pop.w - 24.0f, 36.0f};
+        draw_rounded_rect(p->chooser_ren, &url_box, 6.0f, th.surface, th.knob, true, true);
+
+        int u_len = (int)strlen(p->download_url);
+        int cur = p->download_cursor;
+        if (cur < 0) cur = 0;
+        if (cur > u_len) cur = u_len;
+
+        char u_disp[1100];
+        snprintf(u_disp, sizeof(u_disp), "%.*s|%s", cur, p->download_url, p->download_url + cur);
+
+        SDL_Rect u_clip = {(int)url_box.x + 8, (int)url_box.y, (int)url_box.w - 16, (int)url_box.h};
+        SDL_SetRenderClipRect(p->chooser_ren, &u_clip);
+        draw_text_on_renderer(p->chooser_ren, p->font, url_box.x + 10.0f, url_box.y + 10.0f,
+                              u_disp, th.text_primary);
+        SDL_SetRenderClipRect(p->chooser_ren, NULL);
+    }
+
+    SDL_RenderPresent(p->chooser_ren);
+	}
+
+static void get_volume_buttons(int win_w, SDL_FRect out_btns[10]) {
+    SDL_FRect btn_music = get_music_folder_btn(win_w);
+    float seg_w = 18.0f;
+    float seg_h = 14.0f;
+    float total_w = 10.0f * seg_w;
+    float start_x = btn_music.x + btn_music.w - total_w;
+    float start_y = btn_music.y + btn_music.h + 8.0f;
+
+    for (int i = 0; i < 10; i++) {
+        out_btns[i].x = start_x + (float)i * seg_w;
+        out_btns[i].y = start_y;
+        out_btns[i].w = seg_w;
+        out_btns[i].h = seg_h;
+    }
+}
+
+static void set_player_volume(Player *p, int new_vol) {
+    if (!p) {
+        return;
+    }
+    if (new_vol < 0) new_vol = 0;
+    if (new_vol > 100) new_vol = 100;
+    new_vol = (new_vol / 10) * 10;
+
+    int prev_vol = p->volume;
+    p->volume = new_vol;
+
+    if (p->stream) {
+        SDL_SetAudioStreamGain(p->stream, (float)p->volume / 100.0f);
+    }
+
+    if (p->volume == 0 && !p->paused) {
+        p->paused = true;
+        if (p->audio_dev) {
+            SDL_PauseAudioDevice(p->audio_dev);
+        }
+        mpris_notify_state(p);
+    } else if (prev_vol == 0 && p->volume >= 10 && p->paused) {
+        p->paused = false;
+        if (p->audio_dev) {
+            SDL_ResumeAudioDevice(p->audio_dev);
+        }
+        mpris_notify_state(p);
+    }
+}
+
+static int mpris_open_file(sd_bus_message *m, void *userdata, sd_bus_error *ret_error) {
+    (void)ret_error;
+    Player *p = (Player *)userdata;
+    const char *path = NULL;
+
+    int r = sd_bus_message_read(m, "s", &path);
+    if (r < 0) {
+        return r;
+    }
+
+    if (path && path[0] && play_external_file_if_supported(p, path)) {
+        mpris_notify_state(p);
+    }
+
+    return sd_bus_reply_method_return(m, "");
+}
+
+static bool forward_file_to_running_instance(const char *path) {
+    if (!path || !path[0] || !is_supported_audio_file(path)) {
+        return false;
+    }
+
+    sd_bus *bus = NULL;
+    int r = sd_bus_open_user(&bus);
+    if (r < 0 || !bus) {
+        return false;
+    }
+
+    sd_bus_error error = SD_BUS_ERROR_NULL;
+    sd_bus_message *msg = NULL;
+    sd_bus_message *reply = NULL;
+
+    r = sd_bus_message_new_method_call(bus,
+                                       &msg,
+                                       MPRIS_BUS_NAME,
+                                       "/org/mpris/MediaPlayer2",
+                                       "org.mpris.MediaPlayer2.Player",
+                                       "OpenFile");
+    if (r >= 0) {
+        r = sd_bus_message_append(msg, "s", path);
+    }
+    if (r >= 0) {
+        /* 500 ms timeout in microseconds */
+        r = sd_bus_call(bus, msg, 500000, &error, &reply);
+    }
+
+    sd_bus_message_unref(msg);
+    sd_bus_message_unref(reply);
+    sd_bus_error_free(&error);
+    sd_bus_unref(bus);
+
+    return (r >= 0);
+}
+
+static SDL_FRect get_music_folder_btn(int win_w) {
+    float btn_w = 96.0f;
+    float btn_h = 28.0f;
+    float x = (float)win_w - 24.0f - btn_w;
+    float y = 20.0f;
+    SDL_FRect r = {x, y, btn_w, btn_h};
+    return r;
+}
+
+static void open_music_folder_in_file_manager(void) {
+    const char *home = getenv("HOME");
+    if (!home || !home[0]) {
+        return;
+    }
+
+    char music_dir[PATH_MAX];
+    int n = snprintf(music_dir, sizeof(music_dir), "%s/Music", home);
+    if (n < 0 || (size_t)n >= sizeof(music_dir)) {
+        return;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        return;
+    }
+    if (pid == 0) {
+        setsid();
+
+        pid_t grand = fork();
+        if (grand < 0) {
+            _exit(127);
+        }
+        if (grand > 0) {
+            /* Intermediate child exits immediately so parent never waits on file manager */
+            _exit(0);
+        }
+
+        long max_fd = sysconf(_SC_OPEN_MAX);
+        if (max_fd < 0 || max_fd > 4096) {
+            max_fd = 4096;
+        }
+        for (int fd = 0; fd < (int)max_fd; fd++) {
+            close(fd);
+        }
+
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > STDERR_FILENO) {
+                close(devnull);
+            }
+        }
+
+        execlp("xdg-open", "xdg-open", music_dir, (char *)NULL);
+        _exit(127);
+    }
+
+    /* Reap only the short-lived intermediate child */
+    int status = 0;
+    (void)waitpid(pid, &status, 0);
+}
+
+static bool is_supported_audio_file(const char *path) {
+    if (!path || !path[0]) {
+        return false;
+    }
+    const char *dot = strrchr(path, '.');
+    if (!dot) {
+        return false;
+    }
+    static const char *const exts[] = {
+        ".mp3", ".ogg", ".opus", ".flac", ".wav", ".m4a", ".aac", ".wma"
+    };
+    size_t count = sizeof(exts) / sizeof(exts[0]);
+    for (size_t i = 0; i < count; i++) {
+        if (strcasecmp(dot, exts[i]) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool play_external_file_if_supported(Player *p, const char *path) {
+    if (!p || !path || !is_supported_audio_file(path)) {
+        return false;
+    }
+    if (access(path, R_OK) != 0) {
+        return false;
+    }
+
+    /* Reuse existing playlist entry if already loaded */
+    for (size_t i = 0; i < p->playlist.count; i++) {
+        if (strcmp(p->playlist.items[i], path) == 0) {
+            start_track(p, (int)i);
+            return true;
+        }
+    }
+
+    /* Otherwise append to playlist and play */
+    size_t next_count = p->playlist.count + 1;
+    char **grown = realloc(p->playlist.items, next_count * sizeof(char *));
+    if (!grown) {
+        return false;
+    }
+    char *copy = strdup(path);
+    if (!copy) {
+        return false;
+    }
+    p->playlist.items = grown;
+    p->playlist.items[p->playlist.count] = copy;
+    p->playlist.count = next_count;
+
+    if (p->shuffle_enabled) {
+        rebuild_shuffle_order(p, (int)(p->playlist.count - 1));
+    }
+    start_track(p, (int)(p->playlist.count - 1));
+    return true;
+}
+
+static TTF_Font *load_preferred_font(float pt_size) {
+    if (access(PREFERRED_FONT_PATH, R_OK) != 0) {
+        return NULL;
+    }
+    if (!TTF_WasInit() && !TTF_Init()) {
+        return NULL;
+    }
+    TTF_Font *font = TTF_OpenFont(PREFERRED_FONT_PATH, pt_size);
+    return font; /* NULL -> caller falls back to default SDL_RenderDebugText */
+}
+
+static void draw_ui_text(Player *p, float x, float y, const char *text, SDL_Color color) {
+    if (!p || !p->renderer || !text || !text[0]) {
+        return;
+    }
+    draw_text_on_renderer(p->renderer, p->font, x, y, text, color);
+}
+
+static void draw_rounded_rect(SDL_Renderer *renderer, const SDL_FRect *rect,
+                              float radius, SDL_Color fill, SDL_Color border,
+                              bool draw_fill, bool draw_outline) {
+    if (!renderer || !rect || rect->w <= 0.0f || rect->h <= 0.0f) {
+        return;
+    }
+
+    float max_r = 0.5f * (rect->w < rect->h ? rect->w : rect->h);
+    float r = radius;
+    if (r < 0.0f) r = 0.0f;
+    if (r > max_r) r = max_r;
+
+    if (r <= 0.5f) {
+        if (draw_fill) {
+            SDL_SetRenderDrawColor(renderer, fill.r, fill.g, fill.b, fill.a);
+            SDL_RenderFillRect(renderer, rect);
+        }
+        if (draw_outline) {
+            SDL_SetRenderDrawColor(renderer, border.r, border.g, border.b, border.a);
+            SDL_RenderRect(renderer, rect);
+        }
+        return;
+    }
+
+    const int segs = 8; /* segments per 90-degree corner */
+    const float pi = 3.14159265f;
+
+		if (draw_fill) {
+        SDL_FRect center_box = {rect->x + r, rect->y + r, rect->w - 2.0f * r, rect->h - 2.0f * r};
+        SDL_FRect top_strip  = {rect->x + r, rect->y, rect->w - 2.0f * r, r};
+        SDL_FRect bot_strip  = {rect->x + r, rect->y + rect->h - r, rect->w - 2.0f * r, r};
+        SDL_FRect left_v     = {rect->x, rect->y + r, r, rect->h - 2.0f * r};
+        SDL_FRect right_v    = {rect->x + rect->w - r, rect->y + r, r, rect->h - 2.0f * r};
+
+        SDL_SetRenderDrawColor(renderer, fill.r, fill.g, fill.b, fill.a);
+        if (center_box.w > 0.0f && center_box.h > 0.0f) SDL_RenderFillRect(renderer, &center_box);
+        if (top_strip.w > 0.0f && top_strip.h > 0.0f)   SDL_RenderFillRect(renderer, &top_strip);
+        if (bot_strip.w > 0.0f && bot_strip.h > 0.0f)   SDL_RenderFillRect(renderer, &bot_strip);
+        if (left_v.w > 0.0f && left_v.h > 0.0f)         SDL_RenderFillRect(renderer, &left_v);
+        if (right_v.w > 0.0f && right_v.h > 0.0f)       SDL_RenderFillRect(renderer, &right_v);
+
+        /* Four corner fans */
+        float cx[4] = {
+            rect->x + rect->w - r, /* top-right */
+            rect->x + r,          /* top-left */
+            rect->x + r,          /* bottom-left */
+            rect->x + rect->w - r  /* bottom-right */
+        };
+        float cy[4] = {
+            rect->y + r,          /* top-right */
+            rect->y + r,          /* top-left */
+            rect->y + rect->h - r, /* bottom-left */
+            rect->y + rect->h - r  /* bottom-right */
+        };
+        float start_ang[4] = {
+            -pi * 0.5f,
+            -pi,
+            pi * 0.5f,
+            0.0f
+        };
+
+        SDL_FColor fc = {
+            fill.r / 255.0f,
+            fill.g / 255.0f,
+            fill.b / 255.0f,
+            fill.a / 255.0f
+        };
+
+        for (int c = 0; c < 4; c++) {
+            SDL_Vertex verts[10]; /* center + (segs + 1) arc points, max segs=8 -> 10 */
+            int indices[24];    /* segs * 3 */
+
+            verts[0].position.x = cx[c];
+            verts[0].position.y = cy[c];
+            verts[0].color = fc;
+            verts[0].tex_coord = (SDL_FPoint){0.0f, 0.0f};
+
+            for (int i = 0; i <= segs; i++) {
+                float t = (float)i / (float)segs;
+                float ang = start_ang[c] + t * (pi * 0.5f);
+                verts[i + 1].position.x = cx[c] + cosf(ang) * r;
+                verts[i + 1].position.y = cy[c] + sinf(ang) * r;
+                verts[i + 1].color = fc;
+                verts[i + 1].tex_coord = (SDL_FPoint){0.0f, 0.0f};
+            }
+
+            for (int i = 0; i < segs; i++) {
+                indices[i * 3 + 0] = 0;
+                indices[i * 3 + 1] = i + 1;
+                indices[i * 3 + 2] = i + 2;
+            }
+
+            SDL_RenderGeometry(renderer, NULL, verts, segs + 2, indices, segs * 3);
+        }
+    }
+
+    if (draw_outline) {
+        SDL_SetRenderDrawColor(renderer, border.r, border.g, border.b, border.a);
+
+        /* Top, bottom, left, right straight segments */
+        SDL_RenderLine(renderer, rect->x + r, rect->y, rect->x + rect->w - r, rect->y);
+        SDL_RenderLine(renderer, rect->x + r, rect->y + rect->h, rect->x + rect->w - r, rect->y + rect->h);
+        SDL_RenderLine(renderer, rect->x, rect->y + r, rect->x, rect->y + rect->h - r);
+        SDL_RenderLine(renderer, rect->x + rect->w, rect->y + r, rect->x + rect->w, rect->y + rect->h - r);
+
+        /* Four corner arcs */
+        float cx[4] = {
+            rect->x + rect->w - r,
+            rect->x + r,
+            rect->x + r,
+            rect->x + rect->w - r
+        };
+        float cy[4] = {
+            rect->y + r,
+            rect->y + r,
+            rect->y + rect->h - r,
+            rect->y + rect->h - r
+        };
+        float start_ang[4] = {
+            -pi * 0.5f,
+            -pi,
+            pi * 0.5f,
+            0.0f
+        };
+
+        for (int c = 0; c < 4; c++) {
+            for (int i = 0; i < segs; i++) {
+                float a0 = start_ang[c] + ((float)i / (float)segs) * (pi * 0.5f);
+                float a1 = start_ang[c] + ((float)(i + 1) / (float)segs) * (pi * 0.5f);
+                SDL_RenderLine(renderer,
+                               cx[c] + cosf(a0) * r,
+                               cy[c] + sinf(a0) * r,
+                               cx[c] + cosf(a1) * r,
+                               cy[c] + sinf(a1) * r);
+            }
+        }
+    }
+}
+
+static ThemePalette resolve_theme_palette(void) {
+    SDL_SystemTheme sys_theme = SDL_GetSystemTheme();
+    bool light = (sys_theme == SDL_SYSTEM_THEME_LIGHT);
+
+    if (sys_theme == SDL_SYSTEM_THEME_UNKNOWN) {
+        const char *gtk_theme = getenv("GTK_THEME");
+        if (gtk_theme && strstr(gtk_theme, "light") != NULL) {
+            light = true;
+        }
+    }
+
+		if (light) {
+        ThemePalette p = {
+            .is_light = true,
+            .bg             = {248, 249, 251, 255},
+            .surface        = {234, 236, 240, 255},
+            .border         = {165, 172, 182, 255},
+            .text_primary   = {18,  20,  24,  255},
+            .text_secondary = {62,  68,  78,  255},
+            .track_line     = {190, 195, 204, 255},
+            .accent         = {75,  82,  92,  255},
+            .knob           = {24,  27,  32,  255},
+            .active_btn     = {204, 210, 218, 255}
+        };
+        return p;
+    }
+
+    ThemePalette p = {
+        .is_light = false,
+        .bg             = {16,  17,  20,  255}, /* near-black */
+        .surface        = {36,  39,  45,  255}, /* dark gray */
+        .border         = {92,  98,  110, 255}, /* mid gray */
+        .text_primary   = {238, 240, 244, 255}, /* near-white */
+        .text_secondary = {152, 158, 170, 255}, /* cool gray */
+        .track_line     = {68,  73,  82,  255}, /* dark gray timeline */
+        .accent         = {185, 192, 204, 255}, /* light gray */
+        .knob           = {245, 246, 248, 255}, /* white */
+        .active_btn     = {62,  68,  78,  255}  /* elevated gray */
+    };
+    return p;
+}
+
+__attribute__((unused)) static int mpris_get_shuffle(sd_bus *bus, const char *path, const char *interface,
+                             const char *property, sd_bus_message *reply,
+                             void *userdata, sd_bus_error *ret_error) {
+    (void)bus; (void)path; (void)interface; (void)property; (void)ret_error;
+    Player *p = (Player *)userdata;
+    return sd_bus_message_append(reply, "b", p->shuffle_enabled ? 1 : 0);
+}
+
+__attribute__((unused)) static int mpris_set_shuffle(sd_bus *bus, const char *path, const char *interface,
+                             const char *property, sd_bus_message *value,
+                             void *userdata, sd_bus_error *ret_error) {
+    (void)bus; (void)path; (void)interface; (void)property; (void)ret_error;
+    Player *p = (Player *)userdata;
+    int enabled = 0;
+    int r = sd_bus_message_read(value, "b", &enabled);
+    if (r < 0) {
+        return r;
+    }
+
+    bool next_state = (enabled != 0);
+    if (next_state != p->shuffle_enabled) {
+        p->shuffle_enabled = next_state;
+        if (p->shuffle_enabled) {
+            rebuild_shuffle_order(p, p->track_idx);
+        } else {
+            free_shuffle_order(p);
+        }
+        mpris_notify_state(p);
+    }
+    return 0;
+}
+
+static void free_shuffle_order(Player *p) {
+    free(p->shuffle_order);
+    p->shuffle_order = NULL;
+    p->shuffle_count = 0;
+    p->shuffle_pos = -1;
+}
+
+static void rebuild_shuffle_order(Player *p, int keep_track_idx) {
+    free_shuffle_order(p);
+    if (p->playlist.count == 0) {
+        return;
+    }
+
+    size_t n = p->playlist.count;
+    int *order = malloc(n * sizeof(int));
+    if (!order) {
+        return;
+    }
+
+    for (size_t i = 0; i < n; i++) {
+        order[i] = (int)i;
+    }
+
+    for (size_t i = n; i > 1; i--) {
+        size_t j = (size_t)rand() % i;
+        int tmp = order[i - 1];
+        order[i - 1] = order[j];
+        order[j] = tmp;
+    }
+
+    int found_pos = 0;
+    if (keep_track_idx >= 0 && keep_track_idx < (int)n) {
+        for (size_t i = 0; i < n; i++) {
+            if (order[i] == keep_track_idx) {
+                int tmp = order[0];
+                order[0] = order[i];
+                order[i] = tmp;
+                found_pos = 0;
+                break;
+            }
+        }
+    }
+
+    p->shuffle_order = order;
+    p->shuffle_count = n;
+    p->shuffle_pos = found_pos;
+}
+
+static void step_track(Player *p, int delta) {
+    if (p->playlist.count == 0) {
+        return;
+    }
+
+    if (p->shuffle_enabled) {
+        if (!p->shuffle_order || p->shuffle_count != p->playlist.count) {
+            rebuild_shuffle_order(p, p->track_idx);
+        }
+        if (p->shuffle_order && p->shuffle_count > 0) {
+            int count = (int)p->shuffle_count;
+            int pos = p->shuffle_pos < 0 ? 0 : p->shuffle_pos;
+            pos = ((pos + delta) % count + count) % count;
+            p->shuffle_pos = pos;
+            start_track(p, p->shuffle_order[pos]);
+            return;
+        }
+    }
+
+    start_track(p, p->track_idx + delta);
+}
+
+static void toggle_shuffle(Player *p) {
+    p->shuffle_enabled = !p->shuffle_enabled;
+    if (p->shuffle_enabled) {
+        rebuild_shuffle_order(p, p->track_idx);
+    } else {
+        free_shuffle_order(p);
+    }
+    mpris_notify_state(p);
+}
+
+static void apply_window_height(Player *p) {
+    int cur_w = 0;
+    int cur_h = 0;
+    int target_h = WIN_H;
+    if (p->show_nerd_info) target_h += (WIN_H_NERD - WIN_H);
+    if (p->show_shortcuts) target_h += 164;
+
+    SDL_SetWindowMinimumSize(p->window, WIN_W, target_h);
+    SDL_SetWindowMaximumSize(p->window, WIN_W, target_h);
+
+    SDL_GetWindowSize(p->window, &cur_w, &cur_h);
+    if (cur_w != WIN_W || cur_h != target_h) {
+        SDL_SetWindowSize(p->window, WIN_W, target_h);
+    }
+}
+
+static const char *basename_ptr(const char *path) {
+    if (!path) {
+        return "";
+    }
+    const char *slash = strrchr(path, '/');
+    return slash ? slash + 1 : path;
+}
+
+static bool has_audio_extension(const char *name) {
+    const char *dot = strrchr(name, '.');
+    if (!dot || dot == name) {
+        return false;
+    }
+    char ext[16];
+    size_t i = 0;
+    for (const char *c = dot + 1; *c && i < sizeof(ext) - 1; c++) {
+        ext[i++] = (char)tolower((unsigned char)*c);
+    }
+    ext[i] = '\0';
+
+    static const char *const exts[] = {
+        "opus", "ogg", "mp3", "flac", "wav", "m4a", "aac", "webm", "mka", "wma"
+    };
+    for (size_t k = 0; k < sizeof(exts) / sizeof(exts[0]); k++) {
+        if (strcmp(ext, exts[k]) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static int cmp_str_ptr(const void *a, const void *b) {
+    const char *const *sa = (const char *const *)a;
+    const char *const *sb = (const char *const *)b;
+    return strcmp(*sa, *sb);
+}
+
+static bool playlist_add(Playlist *pl, const char *path) {
+    if (!path || !*path) {
+        return false;
+    }
+    for (size_t i = 0; i < pl->count; i++) {
+        if (strcmp(pl->items[i], path) == 0) {
+            return true;
+        }
+    }
+    if (pl->count == pl->cap) {
+        size_t next_cap = pl->cap == 0 ? 32 : pl->cap * 2;
+        char **next_items = realloc(pl->items, next_cap * sizeof(char *));
+        if (!next_items) {
+            return false;
+        }
+        pl->items = next_items;
+        pl->cap = next_cap;
+    }
+    pl->items[pl->count] = strdup(path);
+    if (!pl->items[pl->count]) {
+        return false;
+    }
+    pl->count++;
+    return true;
+}
+
+static bool playlist_add_path(Playlist *pl, const char *path) {
+    struct stat st;
+    if (stat(path, &st) != 0) {
+        return true;
+    }
+    if (S_ISREG(st.st_mode)) {
+        if (has_audio_extension(path)) {
+            return playlist_add(pl, path);
+        }
+        return true;
+    }
+    if (!S_ISDIR(st.st_mode)) {
+        return true;
+    }
+
+    DIR *dir = opendir(path);
+    if (!dir) {
+        return true;
+    }
+
+    size_t before = pl->count;
+    struct dirent *ent;
+    while ((ent = readdir(dir)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
+            continue;
+        }
+        size_t nlen = strlen(path) + 1 + strlen(ent->d_name) + 1;
+        char *full = malloc(nlen);
+        if (!full) {
+            closedir(dir);
+            return false;
+        }
+        snprintf(full, nlen, "%s/%s", path, ent->d_name);
+
+        struct stat child_st;
+        if (stat(full, &child_st) == 0 && S_ISREG(child_st.st_mode) && has_audio_extension(ent->d_name)) {
+            if (!playlist_add(pl, full)) {
+                free(full);
+                closedir(dir);
+                return false;
+            }
+        }
+        free(full);
+    }
+    closedir(dir);
+
+    if (pl->count > before) {
+        qsort(pl->items + before, pl->count - before, sizeof(char *), cmp_str_ptr);
+    }
+    return true;
+}
+
+static void playlist_free(Playlist *pl) {
+    for (size_t i = 0; i < pl->count; i++) {
+        free(pl->items[i]);
+    }
+    free(pl->items);
+    pl->items = NULL;
+    pl->count = 0;
+    pl->cap = 0;
+}
+
+static bool player_add_watch_root(Player *p, const char *path) {
+    if (!path || !*path) {
+        return true;
+    }
+    for (size_t i = 0; i < p->watch_root_count; i++) {
+        if (strcmp(p->watch_roots[i], path) == 0) {
+            return true;
+        }
+    }
+    if (p->watch_root_count == p->watch_root_cap) {
+        size_t next_cap = p->watch_root_cap == 0 ? 8 : p->watch_root_cap * 2;
+        char **next_roots = realloc(p->watch_roots, next_cap * sizeof(char *));
+        if (!next_roots) {
+            return false;
+        }
+        p->watch_roots = next_roots;
+        p->watch_root_cap = next_cap;
+    }
+    p->watch_roots[p->watch_root_count] = strdup(path);
+    if (!p->watch_roots[p->watch_root_count]) {
+        return false;
+    }
+    p->watch_root_count++;
+    return true;
+}
+
+static void player_free_watch_roots(Player *p) {
+    for (size_t i = 0; i < p->watch_root_count; i++) {
+        free(p->watch_roots[i]);
+    }
+    free(p->watch_roots);
+    p->watch_roots = NULL;
+    p->watch_root_count = 0;
+    p->watch_root_cap = 0;
+}
+
+static void rescan_playlist(Player *p) {
+    if (p->watch_root_count == 0) {
+        return;
+    }
+
+    static uint64_t last_dir_sig = 0;
+    uint64_t sig = 1469598103934665603ULL;
+    for (size_t i = 0; i < p->watch_root_count; i++) {
+        struct stat st;
+        if (stat(p->watch_roots[i], &st) == 0) {
+            sig ^= (uint64_t)st.st_mtime;
+            sig *= 1099511628211ULL;
+            sig ^= (uint64_t)st.st_size;
+            sig *= 1099511628211ULL;
+        }
+    }
+    if (sig == last_dir_sig && p->playlist.count > 0) {
+        return;
+    }
+    last_dir_sig = sig;
+
+    char *active_path = NULL;
+    if (p->playlist.count > 0 && p->track_idx >= 0 && p->track_idx < (int)p->playlist.count) {
+        active_path = strdup(p->playlist.items[p->track_idx]);
+    }
+
+    Playlist fresh = {0};
+    for (size_t i = 0; i < p->watch_root_count; i++) {
+        if (!playlist_add_path(&fresh, p->watch_roots[i])) {
+            playlist_free(&fresh);
+            free(active_path);
+            return;
+        }
+    }
+
+    int next_idx = -1;
+    if (fresh.count > 0) {
+        next_idx = 0;
+        if (active_path) {
+            next_idx = -1;
+            for (size_t i = 0; i < fresh.count; i++) {
+                if (strcmp(fresh.items[i], active_path) == 0) {
+                    next_idx = (int)i;
+                    break;
+                }
+            }
+        }
+    }
+		playlist_free(&p->playlist);
+    p->playlist = fresh;
+    p->track_idx = next_idx;
+
+    if (p->track_idx >= 0 && active_path != NULL &&
+        strcmp(p->playlist.items[p->track_idx], active_path) != 0) {
+        p->meta = fetch_track_meta(p->playlist.items[p->track_idx]);
+    }
+
+    free(active_path);
+}
+
+static void shell_escape_single_quotes(const char *src, char *dst, size_t dst_sz) {
+    size_t j = 0;
+    for (size_t i = 0; src[i] != '\0' && j + 1 < dst_sz; i++) {
+        if (src[i] == '\'') {
+            const char *rep = "'\\''";
+            size_t rlen = strlen(rep);
+            if (j + rlen >= dst_sz) {
+                break;
+            }
+            memcpy(dst + j, rep, rlen);
+            j += rlen;
+        } else {
+            dst[j++] = src[i];
+        }
+    }
+    dst[j] = '\0';
+}
+
+static void format_bytes(int64_t bytes, char *out, size_t out_sz) {
+    if (bytes < 0) {
+        snprintf(out, out_sz, "Unknown");
+        return;
+    }
+    const char *units[] = {"B", "KB", "MB", "GB"};
+    double val = (double)bytes;
+    int u = 0;
+    while (val >= 1024.0 && u < 3) {
+        val /= 1024.0;
+        u++;
+    }
+    if (u == 0) {
+        snprintf(out, out_sz, "%lld %s", (long long)bytes, units[u]);
+    } else {
+        snprintf(out, out_sz, "%.2f %s", val, units[u]);
+    }
+}
+
+static void format_clock(double sec, char *out, size_t out_sz) {
+    if (sec < 0.0 || isnan(sec) || isinf(sec)) {
+        sec = 0.0;
+    }
+    int total = (int)floor(sec + 0.5);
+    int mins = total / 60;
+    int secs = total % 60;
+    snprintf(out, out_sz, "%02d:%02d", mins, secs);
+}
+
+static TrackMeta fetch_track_meta(const char *path) {
+    TrackMeta meta;
+    memset(&meta, 0, sizeof(meta));
+    snprintf(meta.codec, sizeof(meta.codec), "Unknown");
+    snprintf(meta.container, sizeof(meta.container), "Unknown");
+    snprintf(meta.sample_rate, sizeof(meta.sample_rate), "Unknown");
+    snprintf(meta.bitrate, sizeof(meta.bitrate), "Unknown");
+    meta.file_size = -1;
+
+    struct stat st;
+    if (stat(path, &st) == 0 && S_ISREG(st.st_mode)) {
+        meta.file_size = (int64_t)st.st_size;
+    }
+
+    char escaped[1400];
+    shell_escape_single_quotes(path, escaped, sizeof(escaped));
+
+    char cmd[2048];
+    snprintf(
+        cmd,
+        sizeof(cmd),
+        "ffprobe -v error -show_entries "
+        "stream=codec_name,sample_rate,bit_rate:stream_tags=title,TITLE,artist,ARTIST:"
+        "format=format_name,duration,bit_rate:format_tags=title,TITLE,artist,ARTIST "
+        "-of default=noprint_wrappers=1 '%s' 2>/dev/null",
+        escaped
+    );
+
+    FILE *fp = popen(cmd, "r");
+    if (!fp) {
+        return meta;
+    }
+
+    char line[1024];
+    bool stream_br_set = false;
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        size_t len = strlen(line);
+        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) {
+            line[--len] = '\0';
+        }
+
+        if (strncmp(line, "codec_name=", 11) == 0) {
+            if (line[11] != '\0') {
+                snprintf(meta.codec, sizeof(meta.codec), "%.127s", line + 11);
+                meta.valid = true;
+            }
+        } else if (strncmp(line, "sample_rate=", 12) == 0) {
+            if (line[12] != '\0') {
+                long hz = strtol(line + 12, NULL, 10);
+                if (hz > 0) {
+                    snprintf(meta.sample_rate, sizeof(meta.sample_rate), "%.1f kHz", (double)hz / 1000.0);
+                } else {
+                    snprintf(meta.sample_rate, sizeof(meta.sample_rate), "%.55s Hz", line + 12);
+                }
+                meta.valid = true;
+            }
+        } else if (strncmp(line, "bit_rate=", 9) == 0) {
+            if (line[9] != '\0' && strcmp(line + 9, "N/A") != 0) {
+                long bps = strtol(line + 9, NULL, 10);
+                if (bps > 0 && !stream_br_set) {
+                    snprintf(meta.bitrate, sizeof(meta.bitrate), "%ld kbps", bps / 1000);
+                    stream_br_set = true;
+                }
+            }
+        } else if (strncmp(line, "format_name=", 12) == 0) {
+            if (line[12] != '\0') {
+                snprintf(meta.container, sizeof(meta.container), "%.127s", line + 12);
+                meta.valid = true;
+            }
+        } else if (strncmp(line, "duration=", 9) == 0) {
+            if (line[9] != '\0' && strcmp(line + 9, "N/A") != 0) {
+                double d = strtod(line + 9, NULL);
+                if (d > 0.0) {
+                    meta.duration_sec = d;
+                }
+            }
+        } else if (strncmp(line, "TAG:title=", 10) == 0 || strncmp(line, "TAG:TITLE=", 10) == 0) {
+            if (meta.title[0] == '\0' && line[10] != '\0') {
+                snprintf(meta.title, sizeof(meta.title), "%.255s", line + 10);
+            }
+        } else if (strncmp(line, "TAG:artist=", 11) == 0 || strncmp(line, "TAG:ARTIST=", 11) == 0) {
+            if (meta.artist[0] == '\0' && line[11] != '\0') {
+                snprintf(meta.artist, sizeof(meta.artist), "%.255s", line + 11);
+            }
+        }
+    }
+
+    pclose(fp);
+    return meta;
+}
+
+static void stop_decoder(Player *p) {
+    if (p->pcm_fd >= 0) {
+        close(p->pcm_fd);
+        p->pcm_fd = -1;
+    }
+    if (p->decode_pid > 0) {
+        kill(p->decode_pid, SIGTERM);
+        int status = 0;
+        waitpid(p->decode_pid, &status, 0);
+        p->decode_pid = -1;
+    }
+    p->decode_eof = false;
+}
+
+static bool spawn_decoder(Player *p, const char *path, double start_sec) {
+    stop_decoder(p);
+
+    int pipefd[2];
+    if (pipe(pipefd) != 0) {
+        return false;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        return false;
+    }
+
+    if (pid == 0) {
+        close(pipefd[0]);
+        if (dup2(pipefd[1], STDOUT_FILENO) < 0) {
+            _exit(127);
+        }
+        close(pipefd[1]);
+
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > STDERR_FILENO) {
+                close(devnull);
+            }
+        }
+
+        char seek_buf[64];
+        char sr_buf[16];
+        char ch_buf[8];
+        snprintf(sr_buf, sizeof(sr_buf), "%d", SAMPLE_RATE);
+        snprintf(ch_buf, sizeof(ch_buf), "%d", CHANNELS);
+
+        if (start_sec > 0.05) {
+            snprintf(seek_buf, sizeof(seek_buf), "%.3f", start_sec);
+            execlp(
+                "ffmpeg",
+                "ffmpeg",
+                "-nostdin",
+                "-v", "error",
+                "-ss", seek_buf,
+                "-i", path,
+                "-vn",
+                "-f", "f32le",
+                "-acodec", "pcm_f32le",
+                "-ac", ch_buf,
+                "-ar", sr_buf,
+                "pipe:1",
+                (char *)NULL
+            );
+        } else {
+            execlp(
+                "ffmpeg",
+                "ffmpeg",
+                "-nostdin",
+                "-v", "error",
+                "-i", path,
+                "-vn",
+                "-f", "f32le",
+                "-acodec", "pcm_f32le",
+                "-ac", ch_buf,
+                "-ar", sr_buf,
+                "pipe:1",
+                (char *)NULL
+            );
+        }
+        _exit(127);
+    }
+
+    close(pipefd[1]);
+    int flags = fcntl(pipefd[0], F_GETFL, 0);
+    if (flags >= 0) {
+        fcntl(pipefd[0], F_SETFL, flags | O_NONBLOCK);
+    }
+
+    p->decode_pid = pid;
+    p->pcm_fd = pipefd[0];
+    p->decode_eof = false;
+    p->track_start_pos_sec = start_sec > 0.0 ? start_sec : 0.0;
+    p->bytes_fed_from_seek = 0;
+    p->current_pos_sec = p->track_start_pos_sec;
+    return true;
+}
+
+static void start_track_at(Player *p, int idx, double start_sec) {
+    if (p->playlist.count == 0) {
+        stop_decoder(p);
+        SDL_ClearAudioStream(p->stream);
+        p->track_idx = -1;
+        memset(&p->meta, 0, sizeof(p->meta));
+        p->current_pos_sec = 0.0;
+        mpris_notify_state(p);
+        return;
+    }
+
+    int count = (int)p->playlist.count;
+    idx = ((idx % count) + count) % count;
+
+    bool same_track = (idx == p->track_idx && p->meta.valid);
+    p->track_idx = idx;
+    if (!same_track) {
+        p->meta = fetch_track_meta(p->playlist.items[p->track_idx]);
+        record_track_listened(p->playlist.items[p->track_idx]);
+    }
+
+    if (p->meta.duration_sec > 0.0 && start_sec >= p->meta.duration_sec) {
+        start_sec = fmax(0.0, p->meta.duration_sec - 1.0);
+    }
+    if (start_sec < 0.0) {
+        start_sec = 0.0;
+    }
+
+    SDL_ClearAudioStream(p->stream);
+    if (!spawn_decoder(p, p->playlist.items[p->track_idx], start_sec)) {
+        p->decode_eof = true;
+    }
+
+    p->paused = false;
+    SDL_ResumeAudioDevice(p->audio_dev);
+    mpris_notify_state(p);
+}
+
+static void start_track(Player *p, int idx) {
+    start_track_at(p, idx, 0.0);
+}
+
+static int mpris_play(sd_bus_message *m, void *userdata, sd_bus_error *ret_error) {
+    (void)ret_error;
+    Player *p = (Player *)userdata;
+    if (p->pcm_fd < 0 && !p->decode_eof) {
+        start_track(p, p->track_idx >= 0 ? p->track_idx : 0);
+    } else if (p->paused) {
+        p->paused = false;
+        SDL_ResumeAudioDevice(p->audio_dev);
+        mpris_notify_state(p);
+    }
+    return sd_bus_reply_method_return(m, NULL);
+}
+
+static int mpris_pause(sd_bus_message *m, void *userdata, sd_bus_error *ret_error) {
+    (void)ret_error;
+    Player *p = (Player *)userdata;
+    if (!p->paused && (p->pcm_fd >= 0 || !p->decode_eof)) {
+        p->paused = true;
+        SDL_PauseAudioDevice(p->audio_dev);
+        mpris_notify_state(p);
+    }
+    return sd_bus_reply_method_return(m, NULL);
+}
+
+static int mpris_play_pause(sd_bus_message *m, void *userdata, sd_bus_error *ret_error) {
+    (void)ret_error;
+    Player *p = (Player *)userdata;
+    if (p->pcm_fd < 0 && !p->decode_eof) {
+        start_track(p, p->track_idx >= 0 ? p->track_idx : 0);
+    } else {
+        p->paused = !p->paused;
+        if (p->paused) {
+            SDL_PauseAudioDevice(p->audio_dev);
+        } else {
+            SDL_ResumeAudioDevice(p->audio_dev);
+        }
+        mpris_notify_state(p);
+    }
+    return sd_bus_reply_method_return(m, NULL);
+}
+
+static int mpris_next(sd_bus_message *m, void *userdata, sd_bus_error *ret_error) {
+    (void)ret_error;
+    Player *p = (Player *)userdata;
+    step_track(p, 1);
+    return sd_bus_reply_method_return(m, NULL);
+}
+
+static int mpris_previous(sd_bus_message *m, void *userdata, sd_bus_error *ret_error) {
+    (void)ret_error;
+    Player *p = (Player *)userdata;
+    step_track(p, -1);
+    return sd_bus_reply_method_return(m, NULL);
+}
+
+static int mpris_get_playback_status(sd_bus *bus, const char *path, const char *interface,
+                                     const char *property, sd_bus_message *reply,
+                                     void *userdata, sd_bus_error *ret_error) {
+    (void)bus; (void)path; (void)interface; (void)property; (void)ret_error;
+    Player *p = (Player *)userdata;
+    const char *status = "Stopped";
+    if (p->track_idx >= 0 && (p->pcm_fd >= 0 || !p->decode_eof)) {
+        status = p->paused ? "Paused" : "Playing";
+    }
+    return sd_bus_message_append(reply, "s", status);
+}
+
+static int mpris_get_metadata(sd_bus *bus, const char *path, const char *interface,
+                              const char *property, sd_bus_message *reply,
+                              void *userdata, sd_bus_error *ret_error) {
+    (void)bus; (void)path; (void)interface; (void)property; (void)ret_error;
+    Player *p = (Player *)userdata;
+
+    const char *title = "";
+    const char *artist = "";
+    char track_id[128] = "/org/mpris/MediaPlayer2/Track/0";
+
+    if (p->playlist.count > 0 && p->track_idx >= 0 && p->track_idx < (int)p->playlist.count) {
+        title = p->meta.title[0] ? p->meta.title : basename_ptr(p->playlist.items[p->track_idx]);
+        artist = p->meta.artist[0] ? p->meta.artist : "";
+        snprintf(track_id, sizeof(track_id), "/org/mpris/MediaPlayer2/Track/%d", p->track_idx);
+    }
+
+    int r = sd_bus_message_open_container(reply, 'a', "{sv}");
+    if (r < 0) return r;
+
+    r = sd_bus_message_append(reply, "{sv}", "mpris:trackid", "o", track_id);
+    if (r < 0) return r;
+
+    r = sd_bus_message_append(reply, "{sv}", "xesam:title", "s", title);
+    if (r < 0) return r;
+
+    if (artist[0] != '\0') {
+        r = sd_bus_message_append(reply, "{sv}", "xesam:artist", "as", 1, artist);
+        if (r < 0) return r;
+    }
+
+    return sd_bus_message_close_container(reply);
+}
+
+static int mpris_get_position(sd_bus *bus, const char *path, const char *interface,
+                              const char *property, sd_bus_message *reply,
+                              void *userdata, sd_bus_error *ret_error) {
+    (void)bus; (void)path; (void)interface; (void)property; (void)ret_error;
+    Player *p = (Player *)userdata;
+    int64_t pos_us = (p->track_idx >= 0 && p->current_pos_sec > 0.0)
+                     ? (int64_t)(p->current_pos_sec * 1000000.0)
+                     : 0;
+    return sd_bus_message_append(reply, "x", pos_us);
+}
+
+static int mpris_set_position(sd_bus_message *m, void *userdata, sd_bus_error *ret_error) {
+    (void)ret_error;
+    Player *p = (Player *)userdata;
+    const char *track_id = NULL;
+    int64_t pos_us = 0;
+    int r = sd_bus_message_read(m, "ox", &track_id, &pos_us);
+    if (r < 0) return r;
+    if (p->playlist.count > 0 && p->track_idx >= 0) {
+        char expected_id[128];
+        snprintf(expected_id, sizeof(expected_id), "/org/mpris/MediaPlayer2/Track/%d", p->track_idx);
+        if (!track_id || strcmp(track_id, expected_id) == 0) {
+            double sec = (pos_us > 0) ? ((double)pos_us / 1000000.0) : 0.0;
+            start_track_at(p, p->track_idx, sec);
+        }
+    }
+    return sd_bus_reply_method_return(m, NULL);
+}
+
+static int mpris_get_can_control(sd_bus *bus, const char *path, const char *interface,
+                                 const char *property, sd_bus_message *reply,
+                                 void *userdata, sd_bus_error *ret_error) {
+    (void)bus; (void)path; (void)interface; (void)property; (void)userdata; (void)ret_error;
+    return sd_bus_message_append(reply, "b", 1);
+}
+
+static int mpris_get_identity(sd_bus *bus, const char *path, const char *interface,
+                              const char *property, sd_bus_message *reply,
+                              void *userdata, sd_bus_error *ret_error) {
+    (void)bus; (void)path; (void)interface; (void)property; (void)userdata; (void)ret_error;
+    return sd_bus_message_append(reply, "s", "Audio Player");
+}
+
+static const sd_bus_vtable mpris_root_vtable[] = {
+    SD_BUS_VTABLE_START(0),
+    SD_BUS_PROPERTY("Identity", "s", mpris_get_identity, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+    SD_BUS_VTABLE_END
+};
+
+static const sd_bus_vtable mpris_player_vtable[] = {
+    SD_BUS_VTABLE_START(0),
+    SD_BUS_METHOD("Next", "", "", mpris_next, SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("Previous", "", "", mpris_previous, SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("Pause", "", "", mpris_pause, SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("PlayPause", "", "", mpris_play_pause, SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("Play", "", "", mpris_play, SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("OpenFile", "s", "", mpris_open_file, SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_PROPERTY("PlaybackStatus", "s", mpris_get_playback_status, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+    SD_BUS_PROPERTY("Metadata", "a{sv}", mpris_get_metadata, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+    SD_BUS_PROPERTY("CanControl", "b", mpris_get_can_control, 0, SD_BUS_VTABLE_PROPERTY_CONST),
+    SD_BUS_PROPERTY("CanPlay", "b", mpris_get_can_control, 0, SD_BUS_VTABLE_PROPERTY_CONST),
+    SD_BUS_PROPERTY("CanPause", "b", mpris_get_can_control, 0, SD_BUS_VTABLE_PROPERTY_CONST),
+    SD_BUS_PROPERTY("CanGoNext", "b", mpris_get_can_control, 0, SD_BUS_VTABLE_PROPERTY_CONST),
+    SD_BUS_PROPERTY("CanGoPrevious", "b", mpris_get_can_control, 0, SD_BUS_VTABLE_PROPERTY_CONST),
+    SD_BUS_PROPERTY("CanSeek", "b", mpris_get_can_control, 0, SD_BUS_VTABLE_PROPERTY_CONST),
+    SD_BUS_PROPERTY("Position", "x", mpris_get_position, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+    SD_BUS_METHOD("SetPosition", "ox", "", mpris_set_position, SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_VTABLE_END
+};
+
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <errno.h>
+
+static void seek_relative(Player *p, double delta_sec);
+
+static void headless_ipc_dir(char *out, size_t out_sz) {
+    const char *rt = getenv("XDG_RUNTIME_DIR");
+    if (rt && rt[0]) snprintf(out, out_sz, "%s/audioPlayer", rt);
+    else snprintf(out, out_sz, "/tmp/audioPlayer-%d", (int)getuid());
+}
+
+static void json_escape_str(const char *in, char *out, size_t out_sz) {
+    size_t j = 0;
+    if (!out || out_sz == 0) return;
+    for (size_t i = 0; in && in[i] && j + 2 < out_sz; i++) {
+        unsigned char c = (unsigned char)in[i];
+        if (c == '"' || c == '\\') {
+            if (j + 3 >= out_sz) break;
+            out[j++] = '\\';
+            out[j++] = (char)c;
+        } else if (c >= 0x20) {
+            out[j++] = (char)c;
+        }
+    }
+    out[j] = '\0';
+}
+
+static void headless_write_state(Player *p) {
+    if (!p->headless) return;
+    char dir[256], tmp_path[300], final_path[300];
+    headless_ipc_dir(dir, sizeof(dir));
+    snprintf(tmp_path, sizeof(tmp_path), "%s/state.json.tmp", dir);
+    snprintf(final_path, sizeof(final_path), "%s/state.json", dir);
+    const char *status = "Stopped";
+    if (p->track_idx >= 0 && (p->pcm_fd >= 0 || !p->decode_eof)) status = p->paused ? "Paused" : "Playing";
+    const char *raw_title = "";
+    const char *raw_artist = "";
+    if (p->playlist.count > 0 && p->track_idx >= 0 && p->track_idx < (int)p->playlist.count) {
+        raw_title = p->meta.title[0] ? p->meta.title : basename_ptr(p->playlist.items[p->track_idx]);
+        raw_artist = p->meta.artist[0] ? p->meta.artist : "";
+    }
+    char title_esc[512], artist_esc[512];
+    json_escape_str(raw_title, title_esc, sizeof(title_esc));
+    json_escape_str(raw_artist, artist_esc, sizeof(artist_esc));
+    FILE *f = fopen(tmp_path, "w");
+    if (!f) return;
+    fprintf(f, "{\"status\":\"%s\",\"title\":\"%s\",\"artist\":\"%s\",\"posSec\":%d,\"lenSec\":%d,\"shuffle\":%s,\"volume\":%.2f}\n",
+            status, title_esc, artist_esc, (int)p->current_pos_sec, (int)p->meta.duration_sec,
+            p->shuffle_enabled ? "true" : "false", (double)p->volume / 100.0);
+    fclose(f);
+    rename(tmp_path, final_path);
+}
+
+static int headless_ipc_init(Player *p) {
+    if (!p->headless) return -1;
+    char dir[256], fifo_path[300];
+    headless_ipc_dir(dir, sizeof(dir));
+    mkdir(dir, 0700);
+    snprintf(fifo_path, sizeof(fifo_path), "%s/ctrl.fifo", dir);
+    unlink(fifo_path);
+    if (mkfifo(fifo_path, 0600) < 0 && errno != EEXIST) return -1;
+    int fd = open(fifo_path, O_RDONLY | O_NONBLOCK);
+    headless_write_state(p);
+    return fd;
+}
+
+static void headless_ipc_cleanup(Player *p) {
+    if (!p->headless) return;
+    char dir[256], fifo_path[300], state_path[300];
+    headless_ipc_dir(dir, sizeof(dir));
+    snprintf(fifo_path, sizeof(fifo_path), "%s/ctrl.fifo", dir);
+    snprintf(state_path, sizeof(state_path), "%s/state.json", dir);
+    unlink(fifo_path);
+    unlink(state_path);
+    rmdir(dir);
+}
+
+static void headless_ipc_poll(Player *p, int fifo_fd) {
+    if (!p->headless || fifo_fd < 0) return;
+    char buf[256];
+    ssize_t n = read(fifo_fd, buf, sizeof(buf) - 1);
+    if (n <= 0) return;
+    buf[n] = '\0';
+    char *saveptr = NULL;
+    for (char *line = strtok_r(buf, "\r\n", &saveptr); line; line = strtok_r(NULL, "\r\n", &saveptr)) {
+        if (strcmp(line, "play_pause") == 0) {
+            if (p->pcm_fd < 0 && !p->decode_eof) start_track(p, p->track_idx >= 0 ? p->track_idx : 0);
+            else {
+                p->paused = !p->paused;
+                if (p->paused) SDL_PauseAudioDevice(p->audio_dev);
+                else SDL_ResumeAudioDevice(p->audio_dev);
+                mpris_notify_state(p);
+            }
+        } else if (strcmp(line, "next") == 0) step_track(p, 1);
+        else if (strcmp(line, "prev") == 0) step_track(p, -1);
+        else if (strncmp(line, "seek ", 5) == 0) seek_relative(p, atof(line + 5));
+        else if (strcmp(line, "toggle_shuffle") == 0) toggle_shuffle(p);
+        else if (strcmp(line, "quit") == 0) raise(SIGTERM);
+    }
+}
+
+static void mpris_notify_state(Player *p) {
+    if (p->headless) {
+        headless_write_state(p);
+    }
+    if (p->mpris_ok && p->bus) {
+        sd_bus_emit_properties_changed(p->bus, "/org/mpris/MediaPlayer2",
+                                       "org.mpris.MediaPlayer2.Player",
+                                       "PlaybackStatus", "Metadata", NULL);
+    }
+}
+
+static void seek_relative(Player *p, double delta_sec) {
+    if (p->playlist.count == 0 || p->track_idx < 0) {
+        return;
+    }
+    double target = p->current_pos_sec + delta_sec;
+    if (target < 0.0) {
+        target = 0.0;
+    }
+    if (p->meta.duration_sec > 0.0 && target > p->meta.duration_sec) {
+        target = fmax(0.0, p->meta.duration_sec - 0.5);
+    }
+    start_track_at(p, p->track_idx, target);
+}
+
+static void feed_audio(Player *p) {
+    if (p->pcm_fd >= 0 && !p->decode_eof) {
+        int queued = SDL_GetAudioStreamQueued(p->stream);
+        if (queued <= SAMPLE_RATE * BYTES_PER_SAMPLE * 2) {
+            uint8_t buf[16384];
+            for (int iter = 0; iter < 8; iter++) {
+                ssize_t n = read(p->pcm_fd, buf, sizeof(buf));
+                if (n > 0) {
+                    size_t usable = (size_t)n - ((size_t)n % (size_t)BYTES_PER_SAMPLE);
+                    if (usable > 0) {
+                        SDL_PutAudioStreamData(p->stream, buf, (int)usable);
+                        p->bytes_fed_from_seek += usable;
+                    }
+                    if ((size_t)n < sizeof(buf)) {
+                        break;
+                    }
+                } else if (n == 0) {
+                    p->decode_eof = true;
+                    SDL_FlushAudioStream(p->stream);
+                    close(p->pcm_fd);
+                    p->pcm_fd = -1;
+                    if (p->decode_pid > 0) {
+                        int status = 0;
+                        waitpid(p->decode_pid, &status, WNOHANG);
+                        p->decode_pid = -1;
+                    }
+                    break;
+                } else {
+                    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+                        break;
+                    }
+                    p->decode_eof = true;
+                    SDL_FlushAudioStream(p->stream);
+                    close(p->pcm_fd);
+                    p->pcm_fd = -1;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (p->track_idx < 0 || p->playlist.count == 0) {
+        return;
+    }
+
+    int still_queued = SDL_GetAudioStreamQueued(p->stream);
+    double fed_sec = (double)p->bytes_fed_from_seek / (double)(SAMPLE_RATE * BYTES_PER_SAMPLE);
+    double queued_sec = (double)still_queued / (double)(SAMPLE_RATE * BYTES_PER_SAMPLE);
+    double played_sec = fed_sec - queued_sec;
+    if (played_sec < 0.0) {
+        played_sec = 0.0;
+    }
+    p->current_pos_sec = p->track_start_pos_sec + played_sec;
+    if (p->meta.duration_sec > 0.0 && p->current_pos_sec > p->meta.duration_sec) {
+        p->current_pos_sec = p->meta.duration_sec;
+    }
+
+    if (p->decode_eof && still_queued == 0 && !p->paused) {
+        step_track(p, 1);
+    }
+}
+
+static void toggle_nerd_info(Player *p) {
+    p->show_nerd_info = !p->show_nerd_info;
+    apply_window_height(p);
+}
+
+static bool point_in_rect(float x, float y, const SDL_FRect *r) {
+    return x >= r->x && x <= (r->x + r->w) && y >= r->y && y <= (r->y + r->h);
+}
+
+static bool point_over_interactive(const Player *p, float x, float y) {
+    int win_w = WIN_W;
+    SDL_GetWindowSize(p->window, &win_w, NULL);
+
+    float line_x = 74.0f;
+    float right_label_x = (float)win_w - 68.0f;
+    float line_w = right_label_x - line_x - 12.0f;
+    if (line_w < 40.0f) {
+        line_w = 40.0f;
+    }
+
+    SDL_FRect seek_zone = {line_x, 78.0f, line_w, 16.0f};
+    SDL_FRect btn_prev  = {24.0f,  108.0f, 68.0f, 40.0f};
+    SDL_FRect btn_rew10 = {100.0f, 108.0f, 68.0f, 40.0f};
+    SDL_FRect btn_play  = {176.0f, 108.0f, 84.0f, 40.0f};
+    SDL_FRect btn_fwd10 = {268.0f, 108.0f, 68.0f, 40.0f};
+    SDL_FRect btn_next  = {344.0f, 108.0f, 68.0f, 40.0f};
+    SDL_FRect btn_shf   = {420.0f, 108.0f, 92.0f, 40.0f};
+    SDL_FRect btn_nerd  = {520.0f, 108.0f, 96.0f, 40.0f};
+    SDL_FRect btn_music = get_music_folder_btn(win_w);
+
+    SDL_FRect vol_btns[10];
+    get_volume_buttons(win_w, vol_btns);
+    for (int i = 0; i < 10; i++) {
+        if (point_in_rect(x, y, &vol_btns[i])) {
+            return true;
+        }
+    }
+
+    return point_in_rect(x, y, &seek_zone) ||
+           point_in_rect(x, y, &btn_prev)  ||
+           point_in_rect(x, y, &btn_rew10) ||
+           point_in_rect(x, y, &btn_play)  ||
+           point_in_rect(x, y, &btn_fwd10) ||
+           point_in_rect(x, y, &btn_next)  ||
+           point_in_rect(x, y, &btn_shf)   ||
+           point_in_rect(x, y, &btn_music) ||
+           point_in_rect(x, y, &btn_nerd)  ||
+           point_in_rect(x, y, &btn_music);
+}
+
+static void update_hover_cursor(Player *p, float x, float y) {
+    bool over = point_over_interactive(p, x, y);
+    if (over == p->using_hand_cursor) {
+        return;
+    }
+    p->using_hand_cursor = over;
+    if (over && p->cursor_hand) {
+        SDL_SetCursor(p->cursor_hand);
+    } else if (!over && p->cursor_default) {
+        SDL_SetCursor(p->cursor_default);
+    }
+}
+
+static void handle_click(Player *p, float x, float y) {
+    int win_w = WIN_W;
+    SDL_GetWindowSize(p->window, &win_w, NULL);
+
+    float line_x = 74.0f;
+    float right_label_x = (float)win_w - 68.0f;
+    float line_w = right_label_x - line_x - 12.0f;
+    if (line_w < 40.0f) {
+        line_w = 40.0f;
+    }
+
+    SDL_FRect seek_zone = {line_x, 78.0f, line_w, 16.0f};
+    SDL_FRect btn_prev  = {24.0f,  108.0f, 68.0f, 40.0f};
+    SDL_FRect btn_rew10 = {100.0f, 108.0f, 68.0f, 40.0f};
+    SDL_FRect btn_play  = {176.0f, 108.0f, 84.0f, 40.0f};
+    SDL_FRect btn_fwd10 = {268.0f, 108.0f, 68.0f, 40.0f};
+    SDL_FRect btn_next  = {344.0f, 108.0f, 68.0f, 40.0f};
+    SDL_FRect btn_shf   = {420.0f, 108.0f, 92.0f, 40.0f};
+    SDL_FRect btn_nerd  = {520.0f, 108.0f, 96.0f, 40.0f};
+		SDL_FRect btn_music = get_music_folder_btn(win_w);
+
+    SDL_FRect vol_btns[10];
+    get_volume_buttons(win_w, vol_btns);
+    for (int i = 0; i < 10; i++) {
+        if (point_in_rect(x, y, &vol_btns[i])) {
+            int target_vol = (i + 1) * 10;
+            if (p->volume == target_vol) {
+                set_player_volume(p, i * 10);
+            } else {
+                set_player_volume(p, target_vol);
+            }
+            return;
+        }
+    }
+
+    if (point_in_rect(x, y, &seek_zone)) {
+        if (p->playlist.count > 0 && p->track_idx >= 0 && p->meta.duration_sec > 0.0) {
+            float ratio = (x - seek_zone.x) / seek_zone.w;
+            if (ratio < 0.0f) ratio = 0.0f;
+            if (ratio > 1.0f) ratio = 1.0f;
+            start_track_at(p, p->track_idx, (double)ratio * p->meta.duration_sec);
+        }
+    } else if (point_in_rect(x, y, &btn_music)) {
+        open_music_chooser(p);
+        return;
+    } else if (point_in_rect(x, y, &btn_prev)) {
+        step_track(p, -1);
+    } else if (point_in_rect(x, y, &btn_rew10)) {
+        seek_relative(p, -SKIP_SECONDS);
+    } else if (point_in_rect(x, y, &btn_play)) {
+        if (p->pcm_fd < 0 && !p->decode_eof) {
+            start_track(p, p->track_idx >= 0 ? p->track_idx : 0);
+        } else {
+            p->paused = !p->paused;
+            if (p->paused) {
+                SDL_PauseAudioDevice(p->audio_dev);
+            } else {
+                SDL_ResumeAudioDevice(p->audio_dev);
+            }
+            mpris_notify_state(p);
+        }
+    } else if (point_in_rect(x, y, &btn_fwd10)) {
+        seek_relative(p, SKIP_SECONDS);
+    } else if (point_in_rect(x, y, &btn_next)) {
+        step_track(p, 1);
+    } else if (point_in_rect(x, y, &btn_shf)) {
+        toggle_shuffle(p);
+    } else if (point_in_rect(x, y, &btn_nerd)) {
+        toggle_nerd_info(p);
+    } else if (point_in_rect(x, y, &btn_music)) {
+    open_music_folder_in_file_manager();
+		}
+}
+
+static void render_ui(Player *p) {
+    int win_w = WIN_W;
+    SDL_GetWindowSize(p->window, &win_w, NULL);
+
+		ThemePalette th = resolve_theme_palette();
+
+    SDL_SetRenderDrawColor(p->renderer, th.bg.r, th.bg.g, th.bg.b, th.bg.a);
+    SDL_RenderClear(p->renderer);
+
+    /* 1. Track Title (top) and Artist (below) */
+		if (p->playlist.count > 0 && p->track_idx >= 0 && p->track_idx < (int)p->playlist.count) {
+        const char *path = p->playlist.items[p->track_idx];
+        const char *fallback_name = basename_ptr(path);
+        const char *title = p->meta.title[0] ? p->meta.title : fallback_name;
+
+        draw_ui_text(p, 24.0f, 20.0f, title, th.text_primary);
+
+        if (p->meta.artist[0]) {
+            draw_ui_text(p, 24.0f, 40.0f, p->meta.artist, th.text_secondary);
+        }
+    } else {
+        draw_ui_text(p, 24.0f, 20.0f, "No audio files found", th.text_primary);
+    }
+
+    /* 2. Timeline */
+		char cur_str[16];
+    char dur_str[16];
+    format_clock(p->current_pos_sec, cur_str, sizeof(cur_str));
+    format_clock(p->meta.duration_sec, dur_str, sizeof(dur_str));
+
+    float cur_w = 0.0f, cur_h = 0.0f;
+    float dur_w = 0.0f, dur_h = 0.0f;
+    if (p->font) {
+        int w = 0, h = 0;
+        if (TTF_GetStringSize(p->font, cur_str, 0, &w, &h)) {
+            cur_w = (float)w;
+            cur_h = (float)h;
+        }
+        if (TTF_GetStringSize(p->font, dur_str, 0, &w, &h)) {
+            dur_w = (float)w;
+            dur_h = (float)h;
+        }
+    }
+    if (cur_w <= 0.0f || cur_h <= 0.0f) {
+        cur_w = (float)(strlen(cur_str) * 8);
+        cur_h = 8.0f;
+    }
+    if (dur_w <= 0.0f || dur_h <= 0.0f) {
+        dur_w = (float)(strlen(dur_str) * 8);
+        dur_h = 8.0f;
+    }
+
+    float line_y = 86.0f;
+    float cur_x = 24.0f;
+    float dur_x = (float)win_w - 24.0f - dur_w;
+
+    draw_ui_text(p, cur_x, line_y - cur_h * 0.5f, cur_str, th.text_secondary);
+    draw_ui_text(p, dur_x, line_y - dur_h * 0.5f, dur_str, th.text_secondary);
+
+    float line_x = cur_x + cur_w + 12.0f;
+    float line_end_x = dur_x - 12.0f;
+    float line_w = line_end_x - line_x;
+    if (line_w < 20.0f) {
+        line_w = 20.0f;
+    }
+
+    /* Full timeline track */
+    SDL_SetRenderDrawColor(p->renderer, th.track_line.r, th.track_line.g, th.track_line.b, th.track_line.a);
+    SDL_RenderLine(p->renderer, line_x, line_y, line_x + line_w, line_y);
+
+    /* Elapsed portion + scrub handle */
+    double ratio = 0.0;
+    if (p->meta.duration_sec > 0.0) {
+        ratio = p->current_pos_sec / p->meta.duration_sec;
+        if (ratio < 0.0) ratio = 0.0;
+        if (ratio > 1.0) ratio = 1.0;
+    }
+    float handle_x = line_x + (float)(ratio * (double)line_w);
+
+    SDL_SetRenderDrawColor(p->renderer, th.accent.r, th.accent.g, th.accent.b, th.accent.a);
+    SDL_RenderLine(p->renderer, line_x, line_y, handle_x, line_y);
+
+    SDL_FRect handle = {handle_x - 4.0f, line_y - 6.0f, 8.0f, 12.0f};
+    SDL_SetRenderDrawColor(p->renderer, th.knob.r, th.knob.g, th.knob.b, th.knob.a);
+    SDL_RenderFillRect(p->renderer, &handle);
+
+		/* 3. Control buttons: [<<] [<] [:: / |>] [>] [>>] [Shf] [Nerd] */
+    SDL_FRect btn_prev  = {24.0f,  108.0f, 68.0f, 40.0f};
+    SDL_FRect btn_rew10 = {100.0f, 108.0f, 68.0f, 40.0f};
+    SDL_FRect btn_play  = {176.0f, 108.0f, 84.0f, 40.0f};
+    SDL_FRect btn_fwd10 = {268.0f, 108.0f, 68.0f, 40.0f};
+    SDL_FRect btn_next  = {344.0f, 108.0f, 68.0f, 40.0f};
+    SDL_FRect btn_shf   = {420.0f, 108.0f, 92.0f, 40.0f};
+    SDL_FRect btn_nerd  = {520.0f, 108.0f, 96.0f, 40.0f};
+
+    SDL_FRect buttons[7] = {btn_prev, btn_rew10, btn_play, btn_fwd10, btn_next, btn_shf, btn_nerd};
+    const char *labels[7] = {
+        "<<",
+        "<-",
+        p->paused ? "|>" : "||",
+        "->",
+        ">>",
+        p->shuffle_enabled ? "~>" : "¬~>",
+        p->show_nerd_info ? "Nerd: ON" : "Nerd: OFF"
+    };
+
+		for (int i = 0; i < 7; i++) {
+        bool active_toggle = (i == 6 && p->show_nerd_info);
+        SDL_Color fill = active_toggle ? th.active_btn : th.surface;
+
+        draw_rounded_rect(p->renderer, &buttons[i], 7.0f, fill, th.border, true, true);
+
+        float text_w = 0.0f;
+        float text_h = 0.0f;
+        if (p->font) {
+            int w = 0, h = 0;
+            if (TTF_GetStringSize(p->font, labels[i], 0, &w, &h)) {
+                text_w = (float)w;
+                text_h = (float)h;
+            }
+        }
+        if (text_w <= 0.0f || text_h <= 0.0f) {
+            text_w = (float)(strlen(labels[i]) * 8);
+            text_h = 8.0f;
+        }
+        float tx = buttons[i].x + (buttons[i].w - text_w) * 0.5f;
+        float ty = buttons[i].y + (buttons[i].h - text_h) * 0.5f;
+        draw_ui_text(p, tx, ty, labels[i], th.text_primary);
+    }
+
+    /* 4. Optional Nerd Info Panel */
+    if (p->show_nerd_info) {
+        SDL_FRect panel = {24.0f, 158.0f, (float)win_w - 48.0f, 146.0f};
+        SDL_SetRenderDrawColor(p->renderer, th.surface.r, th.surface.g, th.surface.b, th.surface.a);
+        SDL_RenderFillRect(p->renderer, &panel);
+        SDL_SetRenderDrawColor(p->renderer, th.border.r, th.border.g, th.border.b, th.border.a);
+        SDL_RenderRect(p->renderer, &panel);
+
+        if (p->playlist.count > 0 && p->track_idx >= 0 && p->meta.valid) {
+            char size_str[96];
+            format_bytes(p->meta.file_size, size_str, sizeof(size_str));
+
+            char line1[320];
+            char line2[256];
+            char line3[256];
+
+            snprintf(line1, sizeof(line1), "Encoding  : %s (%s)", p->meta.codec, p->meta.container);
+            snprintf(line2, sizeof(line2), "Rate/Bit  : %s  |  %s", p->meta.sample_rate, p->meta.bitrate);
+            snprintf(line3, sizeof(line3), "File Size : %s", size_str);
+
+            SDL_SetRenderDrawColor(p->renderer, th.text_primary.r, th.text_primary.g, th.text_primary.b, th.text_primary.a);
+            SDL_RenderDebugText(p->renderer, 36.0f, 172.0f, line1);
+            SDL_RenderDebugText(p->renderer, 36.0f, 200.0f, line2);
+            SDL_RenderDebugText(p->renderer, 36.0f, 228.0f, line3);
+        } else {
+            SDL_SetRenderDrawColor(p->renderer, th.text_secondary.r, th.text_secondary.g, th.text_secondary.b, th.text_secondary.a);
+            SDL_RenderDebugText(p->renderer, 36.0f, 172.0f, "No track metadata available.");
+        }
+    }
+
+    if (p->show_shortcuts) {
+        float sc_top = p->show_nerd_info ? (float)WIN_H_NERD : (float)WIN_H;
+        render_shortcuts_panel(p->renderer, p->font, th, win_w, sc_top,
+                               MAIN_SHORTCUTS, MAIN_SHORTCUT_COUNT, p->shortcut_hover_idx);
+    }
+
+		SDL_FRect btn_music = get_music_folder_btn(win_w);
+		draw_rounded_rect(p->renderer, &btn_music, 6.0f, th.surface, th.border, true, true);
+
+		const char *m_label = "Music";
+		float mw = 0.0f, mh = 0.0f;
+		if (p->font) {
+		    int w = 0, h = 0;
+		    if (TTF_GetStringSize(p->font, m_label, 0, &w, &h)) {
+		        mw = (float)w;
+		        mh = (float)h;
+		    }
+		}
+		if (mw <= 0.0f || mh <= 0.0f) {
+		    mw = (float)(strlen(m_label) * 8);
+		    mh = 8.0f;
+		}
+		draw_ui_text(p,
+		             btn_music.x + (btn_music.w - mw) * 0.5f,
+		             btn_music.y + (btn_music.h - mh) * 0.5f,
+		             m_label,
+		             th.text_primary);
+
+    SDL_FRect vol_btns[10];
+    get_volume_buttons(win_w, vol_btns);
+
+    SDL_FRect vol_bar = {
+        vol_btns[0].x,
+        vol_btns[0].y,
+        vol_btns[9].x + vol_btns[9].w - vol_btns[0].x,
+        vol_btns[0].h
+    };
+    float pill_r = vol_bar.h * 0.5f;
+
+    /* 1. Unfilled pill background */
+    draw_rounded_rect(p->renderer, &vol_bar, pill_r, th.surface, th.border, true, false);
+
+    /* 2. Active volume fill up to active_steps (0..10) */
+    int active_steps = p->volume / 10;
+    if (active_steps > 0) {
+        float fill_w = (float)active_steps * vol_btns[0].w;
+        SDL_FRect fill_rect = {vol_bar.x, vol_bar.y, fill_w, vol_bar.h};
+
+        if (active_steps == 10) {
+            draw_rounded_rect(p->renderer, &fill_rect, pill_r, th.accent, th.border, true, false);
+        } else {
+            /* Clip to the active width so the left end is rounded and the right edge is flat */
+            SDL_Rect clip = {
+                (int)floorf(fill_rect.x),
+                (int)floorf(fill_rect.y),
+                (int)ceilf(fill_rect.w),
+                (int)ceilf(fill_rect.h) + 1
+            };
+            SDL_SetRenderClipRect(p->renderer, &clip);
+            draw_rounded_rect(p->renderer, &vol_bar, pill_r, th.accent, th.border, true, false);
+            SDL_SetRenderClipRect(p->renderer, NULL);
+        }
+    }
+
+    /* 3. Vertical divider lines between the 10 segments */
+    SDL_SetRenderDrawColor(p->renderer, th.bg.r, th.bg.g, th.bg.b, th.bg.a);
+    for (int i = 1; i < 10; i++) {
+        float div_x = vol_btns[i].x;
+        SDL_FRect tick = {div_x - 1.0f, vol_bar.y + 1.0f, 2.0f, vol_bar.h - 2.0f};
+        SDL_RenderFillRect(p->renderer, &tick);
+    }
+
+    /* 4. Single outer pill border */
+    draw_rounded_rect(p->renderer, &vol_bar, pill_r, th.surface, th.border, false, true);
+
+    if (p->focus_visible && p->focus_idx >= 0 && p->focus_idx < FOCUS_COUNT) {
+      SDL_FRect frect = get_focus_rect(win_w, p->focus_idx);
+      float radius = (p->focus_idx == 0) ? 7.0f : 8.0f;
+
+      SDL_FRect outer_ring = {frect.x - 2.0f, frect.y - 2.0f, frect.w + 4.0f, frect.h + 4.0f};
+      SDL_FRect inner_ring = {frect.x - 1.0f, frect.y - 1.0f, frect.w + 2.0f, frect.h + 2.0f};
+      draw_rounded_rect(p->renderer, &outer_ring, radius + 1.0f, th.surface, th.knob, false, true);
+      draw_rounded_rect(p->renderer, &inner_ring, radius,        th.surface, th.knob, false, true);
+  }
+
+    SDL_RenderPresent(p->renderer);
+}
+
+static void drop_mpris_connection(Player *p) {
+    if (!p) return;
+    if (p->bus) {
+        if (p->mpris_ok) {
+            sd_bus_release_name(p->bus, MPRIS_BUS_NAME);
+        }
+        sd_bus_flush(p->bus);
+        sd_bus_unref(p->bus);
+        p->bus = NULL;
+    }
+    p->mpris_ok = false;
+}
+
+static void get_resume_state_path(char *out, size_t out_sz) {
+    const char *xdg = getenv("XDG_CACHE_HOME");
+    if (xdg && xdg[0] != 0) {
+        snprintf(out, out_sz, "%s/audioPlayer/resume_state.tsv", xdg);
+        return;
+    }
+    const char *home = getenv("HOME");
+    if (home && home[0] != 0) {
+        snprintf(out, out_sz, "%s/.cache/audioPlayer/resume_state.tsv", home);
+        return;
+    }
+    snprintf(out, out_sz, "/tmp/audioPlayer_resume_%d.tsv", (int)getuid());
+}
+
+static void save_resume_state(const Player *p) {
+    if (!p) return;
+    char path[PATH_MAX];
+    get_resume_state_path(path, sizeof(path));
+
+    char dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s", path);
+    char *slash = strrchr(dir, '/');
+    if (slash) {
+        *slash = 0;
+        mkdir(dir, 0755);
+    }
+
+    if (p->playlist.count == 0 || p->track_idx < 0 || (size_t)p->track_idx >= p->playlist.count) {
+        unlink(path);
+        return;
+    }
+
+    char tmp[PATH_MAX + 16];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    FILE *fp = fopen(tmp, "w");
+    if (!fp) return;
+    fprintf(fp, "%d\t%.3f\t%s\n",
+            p->paused ? 1 : 0,
+            p->current_pos_sec,
+            p->playlist.items[p->track_idx]);
+    fclose(fp);
+    rename(tmp, path);
+}
+
+static bool restore_resume_state(Player *p) {
+    if (!p || p->playlist.count == 0) return false;
+    char path[PATH_MAX];
+    get_resume_state_path(path, sizeof(path));
+    FILE *fp = fopen(path, "r");
+    if (!fp) return false;
+
+    char line[PATH_MAX + 64];
+    bool ok = false;
+    if (fgets(line, sizeof(line), fp)) {
+        size_t len = strlen(line);
+        while (len > 0 && (line[len - 1] == 10 || line[len - 1] == 13)) {
+            line[--len] = 0;
+        }
+        char *t1 = strchr(line, 9);
+        char *t2 = t1 ? strchr(t1 + 1, 9) : NULL;
+        if (t1 && t2) {
+            *t1 = 0;
+            *t2 = 0;
+            int was_paused = atoi(line);
+            double pos_sec = atof(t1 + 1);
+            const char *saved_path = t2 + 1;
+
+            for (size_t i = 0; i < p->playlist.count; i++) {
+                if (strcmp(p->playlist.items[i], saved_path) == 0) {
+                    if (pos_sec < 0.0) pos_sec = 0.0;
+                    start_track_at(p, (int)i, pos_sec);
+                    if (p->headless) {
+                        p->paused = false;
+                        SDL_ResumeAudioDevice(p->audio_dev);
+                        mpris_notify_state(p);
+                    } else if (was_paused) {
+                        p->paused = true;
+                        SDL_PauseAudioDevice(p->audio_dev);
+                        mpris_notify_state(p);
+                    }
+                    ok = true;
+                    break;
+                }
+            }
+        }
+    }
+    fclose(fp);
+    return ok;
+}
+
+int main(int argc, char **argv) {
+    SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "wayland,x11");
+    SDL_SetHint(SDL_HINT_RENDER_VSYNC, "0");
+
+    bool forwarded_any = false;
+    for (int i = 1; i < argc; i++) {
+        if (forward_file_to_running_instance(argv[i])) {
+            forwarded_any = true;
+        }
+    }
+    if (forwarded_any) {
+        return 0;
+    }
+
+    bool headless_flag = false;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--headless") == 0) headless_flag = true;
+    }
+    if (!SDL_Init((headless_flag ? 0 : SDL_INIT_VIDEO) | SDL_INIT_AUDIO)) {
+        fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
+        return 1;
+    }
+
+    Player p;
+    memset(&p, 0, sizeof(p));
+    p.pcm_fd = -1;
+    p.decode_pid = -1;
+    p.download_pid = -1;
+    p.track_idx = -1;
+    p.volume = 100;
+    p.last_scan_ms = SDL_GetTicks();
+    p.focus_idx = 0;
+    p.focus_visible = false;
+    p.shuffle_enabled = true;
+    p.shortcut_hover_idx = -1;
+    p.chooser_shortcut_hover_idx = -1;
+
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--headless") == 0) p.headless = true;
+    }
+    if (!p.headless) {
+        p.window = SDL_CreateWindow("Audio Player", WIN_W, WIN_H, 0);
+    if (!p.window) {
+        fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError());
+        SDL_Quit();
+        return 1;
+    }
+    SDL_ShowWindow(p.window);
+
+    p.renderer = SDL_CreateRenderer(p.window, NULL);
+    if (!p.renderer) {
+        fprintf(stderr, "SDL_CreateRenderer failed: %s\n", SDL_GetError());
+        if (p.window) SDL_DestroyWindow(p.window);
+        SDL_Quit();
+        return 1;
+    }
+
+		p.font = load_preferred_font(13.0f);
+    p.cursor_default = SDL_GetDefaultCursor();
+    p.cursor_hand = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_POINTER);
+
+    }
+    SDL_AudioSpec spec;
+    SDL_zero(spec);
+    spec.format = SDL_AUDIO_F32;
+    spec.channels = CHANNELS;
+    spec.freq = SAMPLE_RATE;
+
+    p.audio_dev = SDL_OpenAudioDevice(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec);
+    if (p.audio_dev == 0) {
+        fprintf(stderr, "SDL_OpenAudioDevice failed: %s\n", SDL_GetError());
+        if (p.renderer) SDL_DestroyRenderer(p.renderer);
+        if (p.window) SDL_DestroyWindow(p.window);
+        SDL_Quit();
+        return 1;
+    }
+
+    p.stream = SDL_CreateAudioStream(&spec, &spec);
+    if (!p.stream || !SDL_BindAudioStream(p.audio_dev, p.stream)) {
+        fprintf(stderr, "SDL_CreateAudioStream / SDL_BindAudioStream failed: %s\n", SDL_GetError());
+        SDL_CloseAudioDevice(p.audio_dev);
+        if (p.renderer) SDL_DestroyRenderer(p.renderer);
+        if (p.window) SDL_DestroyWindow(p.window);
+        SDL_Quit();
+        return 1;
+    }
+
+    int headless_fifo_fd = -1;
+    if (p.headless) {
+        headless_fifo_fd = headless_ipc_init(&p);
+    }
+    int bus_rc = sd_bus_open_user(&p.bus);
+    if (bus_rc >= 0 && p.bus) {
+        int r1 = sd_bus_add_object_vtable(p.bus, NULL, "/org/mpris/MediaPlayer2",
+                                        "org.mpris.MediaPlayer2", mpris_root_vtable, &p);
+        int r2 = sd_bus_add_object_vtable(p.bus, NULL, "/org/mpris/MediaPlayer2",
+                                        "org.mpris.MediaPlayer2.Player", mpris_player_vtable, &p);
+        int r3 = sd_bus_request_name(p.bus, MPRIS_BUS_NAME, 0);
+        if (r1 >= 0 && r2 >= 0 && r3 >= 0) {
+            sd_bus_flush(p.bus);
+            p.mpris_ok = true;
+        } else {
+            fprintf(stderr, "MPRIS setup failed (vtable_root=%d, vtable_player=%d, req_name=%d)\n", r1, r2, r3);
+            sd_bus_unref(p.bus);
+            p.bus = NULL;
+            p.mpris_ok = false;
+        }
+    } else {
+        fprintf(stderr, "sd_bus_open_user failed: %s\n", strerror(-bus_rc));
+        p.bus = NULL;
+        p.mpris_ok = false;
+    }
+
+    int path_arg_count = 0;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--headless") != 0) path_arg_count++;
+    }
+
+    if (path_arg_count > 0) {
+        for (int i = 1; i < argc; i++) {
+            const char *arg = argv[i];
+            if (strcmp(arg, "--headless") == 0) continue;
+            if (strncmp(arg, "file://", 7) == 0) {
+                arg += 7;
+            }
+            if (!player_add_watch_root(&p, arg) || !playlist_add_path(&p.playlist, arg)) {
+                if (p.bus) sd_bus_unref(p.bus);
+                player_free_watch_roots(&p);
+                playlist_free(&p.playlist);
+                SDL_CloseAudioDevice(p.audio_dev);
+                if (p.renderer) SDL_DestroyRenderer(p.renderer);
+                if (p.window) SDL_DestroyWindow(p.window);
+                SDL_Quit();
+                return 1;
+            }
+        }
+    } else {
+        const char *xdg_music = getenv("XDG_MUSIC_DIR");
+        if (xdg_music && xdg_music[0] != '\0') {
+            if (!player_add_watch_root(&p, xdg_music) || !playlist_add_path(&p.playlist, xdg_music)) {
+                if (p.bus) sd_bus_unref(p.bus);
+                player_free_watch_roots(&p);
+                playlist_free(&p.playlist);
+                SDL_CloseAudioDevice(p.audio_dev);
+                if (p.renderer) SDL_DestroyRenderer(p.renderer);
+                if (p.window) SDL_DestroyWindow(p.window);
+                SDL_Quit();
+                return 1;
+            }
+        } else {
+            const char *home = getenv("HOME");
+            if (home && home[0] != '\0') {
+                size_t len = strlen(home) + strlen("/Music") + 1;
+                char *default_music = malloc(len);
+                if (!default_music) {
+                    if (p.bus) sd_bus_unref(p.bus);
+                    player_free_watch_roots(&p);
+                    playlist_free(&p.playlist);
+                    SDL_CloseAudioDevice(p.audio_dev);
+                    if (p.renderer) SDL_DestroyRenderer(p.renderer);
+                    if (p.window) SDL_DestroyWindow(p.window);
+                    SDL_Quit();
+                    return 1;
+                }
+                snprintf(default_music, len, "%s/Music", home);
+                bool ok = player_add_watch_root(&p, default_music) &&
+                          playlist_add_path(&p.playlist, default_music);
+                free(default_music);
+                if (!ok) {
+                    if (p.bus) sd_bus_unref(p.bus);
+                    player_free_watch_roots(&p);
+                    playlist_free(&p.playlist);
+                    SDL_CloseAudioDevice(p.audio_dev);
+                    if (p.renderer) SDL_DestroyRenderer(p.renderer);
+                    if (p.window) SDL_DestroyWindow(p.window);
+                    SDL_Quit();
+                    return 1;
+                }
+            }
+        }
+    }
+
+    if (p.playlist.count > 0) {
+        srand((unsigned int)(time(NULL) ^ (uintptr_t)&p ^ (uintptr_t)getpid()));
+        bool restored = (path_arg_count == 0) ? restore_resume_state(&p) : false;
+        if (restored) {
+            if (p.shuffle_enabled) {
+                rebuild_shuffle_order(&p, p.track_idx);
+            }
+        } else {
+            int initial_idx = rand() % (int)p.playlist.count;
+            if (p.shuffle_enabled) {
+                rebuild_shuffle_order(&p, initial_idx);
+            }
+            start_track(&p, initial_idx);
+        }
+    }
+
+    bool running = true;
+    bool ui_dirty = true;
+    int last_drawn_sec = -1;
+    uint64_t paused_since_ms = p.paused ? SDL_GetTicks() : 0;
+    while (running) {
+        int wait_ms = (p.paused && p.download_pid <= 0) ? 500 : 40;
+        if (ui_dirty) {
+            wait_ms = 0;
+        }
+        SDL_Event ev;
+        if (SDL_WaitEventTimeout(&ev, wait_ms)) {
+            do {
+            ui_dirty = true;
+            if (p.chooser_win && ev.window.windowID == p.chooser_win_id) {
+                if (ev.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
+                    if (p.download_modal_open) {
+                        p.download_modal_open = false;
+                        SDL_StopTextInput(p.chooser_win);
+                    }
+                    if (p.meta_editor_open) {
+                        p.meta_editor_open = false;
+                        SDL_StopTextInput(p.chooser_win);
+                    }
+                    close_music_chooser(&p);
+                    continue;
+                }
+
+                if (p.download_modal_open) {
+                    int win_w = CHOOSER_W;
+                    SDL_GetWindowSize(p.chooser_win, &win_w, NULL);
+                    SDL_FRect dl_btn = get_chooser_download_btn_rect(win_w);
+                    float pop_w = 340.0f;
+                    float pop_h = 84.0f;
+                    float pop_x = dl_btn.x;
+                    if (pop_x + pop_w > (float)win_w - CHOOSER_PAD) {
+                        pop_x = (float)win_w - CHOOSER_PAD - pop_w;
+                    }
+                    if (pop_x < CHOOSER_PAD) {
+                        pop_x = CHOOSER_PAD;
+                    }
+                    SDL_FRect pop = {pop_x, dl_btn.y + dl_btn.h + 4.0f, pop_w, pop_h};
+
+                    if (ev.type == SDL_EVENT_TEXT_INPUT) {
+                        size_t cur_len = strlen(p.download_url);
+                        size_t add_len = strlen(ev.text.text);
+                        if (p.download_cursor < 0) p.download_cursor = 0;
+                        if ((size_t)p.download_cursor > cur_len) p.download_cursor = (int)cur_len;
+                        if (cur_len + add_len < sizeof(p.download_url)) {
+                            memmove(p.download_url + p.download_cursor + add_len,
+                                    p.download_url + p.download_cursor,
+                                    cur_len - (size_t)p.download_cursor + 1);
+                            memcpy(p.download_url + p.download_cursor, ev.text.text, add_len);
+                            p.download_cursor += (int)add_len;
+                        }
+                    } else if (ev.type == SDL_EVENT_KEY_DOWN) {
+                        int len = (int)strlen(p.download_url);
+                        if (p.download_cursor < 0) p.download_cursor = 0;
+                        if (p.download_cursor > len) p.download_cursor = len;
+
+                        if ((ev.key.mod & SDL_KMOD_CTRL) && ev.key.key == SDLK_V) {
+                            char *clip = SDL_GetClipboardText();
+                            if (clip) {
+                                for (char *c = clip; *c; c++) {
+                                    if (*c == '\r' || *c == '\n') *c = '\0';
+                                }
+                                size_t cur_len = strlen(p.download_url);
+                                size_t add_len = strlen(clip);
+                                if (cur_len + add_len < sizeof(p.download_url)) {
+                                    memmove(p.download_url + p.download_cursor + add_len,
+                                            p.download_url + p.download_cursor,
+                                            cur_len - (size_t)p.download_cursor + 1);
+                                    memcpy(p.download_url + p.download_cursor, clip, add_len);
+                                    p.download_cursor += (int)add_len;
+                                }
+                                SDL_free(clip);
+                            }
+                        } else if (ev.key.key == SDLK_LEFT) {
+                            if (p.download_cursor > 0) p.download_cursor--;
+                        } else if (ev.key.key == SDLK_RIGHT) {
+                            if (p.download_cursor < len) p.download_cursor++;
+                        } else if (ev.key.key == SDLK_HOME) {
+                            p.download_cursor = 0;
+                        } else if (ev.key.key == SDLK_END) {
+                            p.download_cursor = len;
+                        } else if (ev.key.key == SDLK_BACKSPACE) {
+                            if (p.download_cursor > 0) {
+                                memmove(p.download_url + p.download_cursor - 1,
+                                        p.download_url + p.download_cursor,
+                                        (size_t)(len - p.download_cursor + 1));
+                                p.download_cursor--;
+                            }
+                        } else if (ev.key.key == SDLK_DELETE) {
+                            if (p.download_cursor < len) {
+                                memmove(p.download_url + p.download_cursor,
+                                        p.download_url + p.download_cursor + 1,
+                                        (size_t)(len - p.download_cursor));
+                            }
+                        } else if (ev.key.key == SDLK_RETURN || ev.key.key == SDLK_KP_ENTER) {
+                            start_background_download(&p, p.download_url);
+                            p.download_modal_open = false;
+                            SDL_StopTextInput(p.chooser_win);
+                        } else if (ev.key.key == SDLK_ESCAPE) {
+                            p.download_modal_open = false;
+                            SDL_StopTextInput(p.chooser_win);
+                        }
+                    } else if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN && ev.button.button == SDL_BUTTON_LEFT) {
+                        if (!point_in_rect(ev.button.x, ev.button.y, &pop)) {
+                            p.download_modal_open = false;
+                            SDL_StopTextInput(p.chooser_win);
+                        }
+                    }
+                    continue;
+                }
+
+                if (p.meta_editor_open) {
+                    int win_w = CHOOSER_W;
+                    SDL_GetWindowSize(p.chooser_win, &win_w, NULL);
+                    SDL_FRect modal      = {70.0f, 105.0f, (float)win_w - 140.0f, 195.0f};
+                    SDL_FRect title_box  = {modal.x + 18.0f, modal.y + 48.0f, modal.w - 36.0f, 34.0f};
+                    SDL_FRect artist_box = {modal.x + 18.0f, modal.y + 98.0f, modal.w - 36.0f, 34.0f};
+                    SDL_FRect save_btn   = {modal.x + 18.0f, modal.y + 146.0f, 90.0f, 32.0f};
+                    SDL_FRect cancel_btn = {save_btn.x + save_btn.w + 10.0f, modal.y + 146.0f, 96.0f, 32.0f};
+
+                    if (ev.type == SDL_EVENT_TEXT_INPUT) {
+                        char *dst = (p.meta_edit_field == 0) ? p.meta_edit_title : p.meta_edit_artist;
+                        size_t cap = sizeof(p.meta_edit_title);
+                        size_t cur_len = strlen(dst);
+                        size_t add_len = strlen(ev.text.text);
+                        if (p.meta_edit_cursor < 0) p.meta_edit_cursor = 0;
+                        if ((size_t)p.meta_edit_cursor > cur_len) p.meta_edit_cursor = (int)cur_len;
+                        if (cur_len + add_len < cap - 1) {
+                            memmove(dst + p.meta_edit_cursor + add_len,
+                                    dst + p.meta_edit_cursor,
+                                    cur_len - (size_t)p.meta_edit_cursor + 1);
+                            memcpy(dst + p.meta_edit_cursor, ev.text.text, add_len);
+                            p.meta_edit_cursor += (int)add_len;
+                        }
+                    } else if (ev.type == SDL_EVENT_KEY_DOWN) {
+                        char *dst = (p.meta_edit_field == 0) ? p.meta_edit_title : p.meta_edit_artist;
+                        int len = (int)strlen(dst);
+                        if (p.meta_edit_cursor < 0) p.meta_edit_cursor = 0;
+                        if (p.meta_edit_cursor > len) p.meta_edit_cursor = len;
+
+                        if (ev.key.key == SDLK_TAB || ev.key.key == SDLK_UP || ev.key.key == SDLK_DOWN) {
+                            p.meta_edit_field = 1 - p.meta_edit_field;
+                            char *next_dst = (p.meta_edit_field == 0) ? p.meta_edit_title : p.meta_edit_artist;
+                            p.meta_edit_cursor = (int)strlen(next_dst);
+                        } else if (ev.key.key == SDLK_LEFT) {
+                            if (p.meta_edit_cursor > 0) {
+                                p.meta_edit_cursor--;
+                                while (p.meta_edit_cursor > 0 &&
+                                       ((unsigned char)dst[p.meta_edit_cursor] & 0xC0) == 0x80) {
+                                    p.meta_edit_cursor--;
+                                }
+                            }
+                        } else if (ev.key.key == SDLK_RIGHT) {
+                            if (p.meta_edit_cursor < len) {
+                                p.meta_edit_cursor++;
+                                while (p.meta_edit_cursor < len &&
+                                       ((unsigned char)dst[p.meta_edit_cursor] & 0xC0) == 0x80) {
+                                    p.meta_edit_cursor++;
+                                }
+                            }
+                        } else if (ev.key.key == SDLK_HOME) {
+                            p.meta_edit_cursor = 0;
+                        } else if (ev.key.key == SDLK_END) {
+                            p.meta_edit_cursor = len;
+                        } else if (ev.key.key == SDLK_BACKSPACE) {
+                            if (p.meta_edit_cursor > 0) {
+                                int prev = p.meta_edit_cursor - 1;
+                                while (prev > 0 && ((unsigned char)dst[prev] & 0xC0) == 0x80) {
+                                    prev--;
+                                }
+                                memmove(dst + prev, dst + p.meta_edit_cursor, (size_t)(len - p.meta_edit_cursor + 1));
+                                p.meta_edit_cursor = prev;
+                            }
+                        } else if (ev.key.key == SDLK_DELETE) {
+                            if (p.meta_edit_cursor < len) {
+                                int next = p.meta_edit_cursor + 1;
+                                while (next < len && ((unsigned char)dst[next] & 0xC0) == 0x80) {
+                                    next++;
+                                }
+                                memmove(dst + p.meta_edit_cursor, dst + next, (size_t)(len - next + 1));
+                            }
+                        } else if (ev.key.key == SDLK_RETURN || ev.key.key == SDLK_KP_ENTER) {
+                            if (save_track_metadata_ffmpeg(&p, p.meta_edit_item_idx, p.meta_edit_title, p.meta_edit_artist)) { save_meta_cache_from_library(&p); }
+                            p.meta_editor_open = false;
+                            SDL_StopTextInput(p.chooser_win);
+                        } else if (ev.key.key == SDLK_ESCAPE) {
+                            p.meta_editor_open = false;
+                            SDL_StopTextInput(p.chooser_win);
+                        }
+                    } else if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN && ev.button.button == SDL_BUTTON_LEFT) {
+                        if (point_in_rect(ev.button.x, ev.button.y, &title_box)) {
+                            p.meta_edit_field = 0;
+                            p.meta_edit_cursor = (int)strlen(p.meta_edit_title);
+                        } else if (point_in_rect(ev.button.x, ev.button.y, &artist_box)) {
+                            p.meta_edit_field = 1;
+                            p.meta_edit_cursor = (int)strlen(p.meta_edit_artist);
+                        } else if (point_in_rect(ev.button.x, ev.button.y, &save_btn)) {
+                            if (save_track_metadata_ffmpeg(&p, p.meta_edit_item_idx, p.meta_edit_title, p.meta_edit_artist)) { save_meta_cache_from_library(&p); }
+                            p.meta_editor_open = false;
+                            SDL_StopTextInput(p.chooser_win);
+                        } else if (point_in_rect(ev.button.x, ev.button.y, &cancel_btn) ||
+                                   !point_in_rect(ev.button.x, ev.button.y, &modal)) {
+                            p.meta_editor_open = false;
+                            SDL_StopTextInput(p.chooser_win);
+                        }
+                    }
+                    continue;
+                }
+
+                switch (ev.type) {
+                    case SDL_EVENT_MOUSE_WHEEL: {
+                        if (p.lib_count > CHOOSER_VISIBLE_ROWS) {
+                            int max_offset = (int)p.lib_count - CHOOSER_VISIBLE_ROWS;
+                            p.lib_offset += (ev.wheel.y > 0) ? -1 : 1;
+                            if (p.lib_offset < 0) p.lib_offset = 0;
+                            if (p.lib_offset > max_offset) p.lib_offset = max_offset;
+                        }
+                        break;
+                    }
+
+                    case SDL_EVENT_MOUSE_MOTION: {
+                        int win_w = CHOOSER_W;
+                        SDL_GetWindowSize(p.chooser_win, &win_w, NULL);
+                        SDL_FRect sort_btn = get_chooser_sort_btn_rect(win_w);
+                        SDL_FRect edit_btn = get_chooser_edit_toggle_rect(win_w);
+                        SDL_FRect dl_btn   = get_chooser_download_btn_rect(win_w);
+
+                        p.sort_menu_hover = -1;
+                        if (p.sort_menu_open) {
+                            for (int i = 0; i < SORT_MODE_COUNT; i++) {
+                                SDL_FRect opt_r = get_chooser_sort_item_rect(win_w, i);
+                                if (point_in_rect(ev.motion.x, ev.motion.y, &opt_r)) {
+                                    p.sort_menu_hover = i;
+                                    break;
+                                }
+                            }
+                        }
+
+                        if (point_in_rect(ev.motion.x, ev.motion.y, &sort_btn) ||
+                            point_in_rect(ev.motion.x, ev.motion.y, &edit_btn) ||
+                            point_in_rect(ev.motion.x, ev.motion.y, &dl_btn) ||
+                            p.sort_menu_hover >= 0) {
+                            if (p.cursor_hand) {
+                                SDL_SetCursor(p.cursor_hand);
+                            }
+                            break;
+                        }
+
+                        if (!p.sort_menu_open && ev.motion.y >= CHOOSER_LIST_TOP &&
+                            ev.motion.y < CHOOSER_LIST_TOP + CHOOSER_VISIBLE_ROWS * CHOOSER_ROW_H) {
+                            int slot = (int)((ev.motion.y - CHOOSER_LIST_TOP) / CHOOSER_ROW_H);
+                            int idx = p.lib_offset + slot;
+                            if (slot >= 0 && slot < CHOOSER_VISIBLE_ROWS &&
+                                idx >= 0 && (size_t)idx < p.lib_count) {
+                                p.chooser_focus_visible = false;
+                                p.lib_selected_idx = idx;
+                                if (p.cursor_hand) SDL_SetCursor(p.cursor_hand);
+                                break;
+                            }
+                        }
+
+                        p.chooser_shortcut_hover_idx = -1;
+                        if (p.chooser_show_shortcuts) {
+                            SDL_FRect sc_rects[16];
+                            get_shortcut_btn_rects(win_w, (float)CHOOSER_H - 4.0f, CHOOSER_SHORTCUT_COUNT, sc_rects);
+                            for (int i = 0; i < CHOOSER_SHORTCUT_COUNT; i++) {
+                                if (point_in_rect(ev.motion.x, ev.motion.y, &sc_rects[i])) {
+                                    p.chooser_shortcut_hover_idx = i;
+                                    if (p.cursor_hand) SDL_SetCursor(p.cursor_hand);
+                                    break;
+                                }
+                            }
+                            if (p.chooser_shortcut_hover_idx >= 0) break;
+                        }
+
+                        if (p.cursor_default) {
+                            SDL_SetCursor(p.cursor_default);
+                        }
+                        break;
+                    }
+
+                    case SDL_EVENT_MOUSE_BUTTON_DOWN: {
+                        if (ev.button.button != SDL_BUTTON_LEFT) {
+                            break;
+                        }
+                        int win_w = CHOOSER_W;
+                        SDL_GetWindowSize(p.chooser_win, &win_w, NULL);
+                        SDL_FRect sort_btn = get_chooser_sort_btn_rect(win_w);
+                        SDL_FRect edit_btn = get_chooser_edit_toggle_rect(win_w);
+                        SDL_FRect dl_btn   = get_chooser_download_btn_rect(win_w);
+
+                        if (point_in_rect(ev.button.x, ev.button.y, &dl_btn)) {
+                            if (p.download_pid <= 0) {
+                                p.download_modal_open = true;
+                                p.download_url[0] = '\0';
+                                p.download_cursor = 0;
+                                p.sort_menu_open = false;
+                                p.sort_menu_hover = -1;
+                                p.chooser_focus_visible = false;
+                                SDL_StartTextInput(p.chooser_win);
+                            }
+                            break;
+                        }
+
+                        if (point_in_rect(ev.button.x, ev.button.y, &edit_btn)) {
+                            p.chooser_edit_mode = !p.chooser_edit_mode;
+                            p.sort_menu_open = false;
+                            p.sort_menu_hover = -1;
+                            break;
+                        }
+
+                        if (point_in_rect(ev.button.x, ev.button.y, &sort_btn)) {
+                            p.sort_menu_open = !p.sort_menu_open;
+                            p.sort_menu_hover = -1;
+                            break;
+                        }
+
+                        if (p.sort_menu_open) {
+                            for (int i = 0; i < SORT_MODE_COUNT; i++) {
+                                SDL_FRect opt_r = get_chooser_sort_item_rect(win_w, i);
+                                if (point_in_rect(ev.button.x, ev.button.y, &opt_r)) {
+                                    p.sort_mode = (ChooserSortMode)i;
+                                    apply_chooser_sort(&p);
+                                    p.lib_offset = 0;
+                                    p.lib_selected_idx = (p.lib_count > 0) ? 0 : -1;
+                                    break;
+                                }
+                            }
+                            p.sort_menu_open = false;
+                            p.sort_menu_hover = -1;
+                            break;
+                        }
+
+                        if (ev.button.y >= CHOOSER_LIST_TOP &&
+                            ev.button.y < CHOOSER_LIST_TOP + CHOOSER_VISIBLE_ROWS * CHOOSER_ROW_H) {
+                            int slot = (int)((ev.button.y - CHOOSER_LIST_TOP) / CHOOSER_ROW_H);
+                            int idx = p.lib_offset + slot;
+                            if (slot >= 0 && slot < CHOOSER_VISIBLE_ROWS &&
+                                idx >= 0 && (size_t)idx < p.lib_count) {
+                                if (p.chooser_edit_mode) {
+                                    p.meta_edit_item_idx = idx;
+                                    p.meta_edit_field = 0;
+                                    snprintf(p.meta_edit_title, sizeof(p.meta_edit_title), "%s", p.lib_items[idx].title);
+                                    snprintf(p.meta_edit_artist, sizeof(p.meta_edit_artist), "%s", p.lib_items[idx].artist);
+                                    p.meta_edit_cursor = (int)strlen(p.meta_edit_title);
+                                    p.meta_editor_open = true;
+                                    SDL_StartTextInput(p.chooser_win);
+                                } else {
+                                    play_external_file_if_supported(&p, p.lib_items[idx].path);
+                                    close_music_chooser(&p);
+                                }
+                            }
+                        }
+                        break;
+                    }
+
+                    case SDL_EVENT_KEY_DOWN: {
+                        int delta = 0;
+                        bool is_tab = false;
+                        if (ev.key.key == SDLK_SPACE) {
+                            p.chooser_focus_visible = !p.chooser_focus_visible;
+                            if (p.chooser_focus_visible) {
+                                p.lib_selected_idx = -4;
+                            }
+                            break;
+                        } else if (ev.key.key == SDLK_TAB) {
+                            bool shift = (ev.key.mod & SDL_KMOD_SHIFT) != 0;
+                            if (!p.chooser_focus_visible) {
+                                p.chooser_focus_visible = true;
+                                p.lib_selected_idx = shift ? -3 : -4;
+                                break;
+                            }
+                            is_tab = true;
+                            delta = shift ? -1 : 1;
+                        } else if (ev.key.key == SDLK_UP || ev.key.key == SDLK_W) {
+                            p.chooser_focus_visible = true;
+                            if (p.sort_menu_open) {
+                                int cnt = (int)SORT_MODE_COUNT;
+                                int cur = (p.sort_menu_hover >= 0) ? p.sort_menu_hover : (int)p.sort_mode;
+                                p.sort_menu_hover = (cur - 1 + cnt) % cnt;
+                                break;
+                            }
+                            delta = -1;
+                        } else if (ev.key.key == SDLK_DOWN || ev.key.key == SDLK_S) {
+                            p.chooser_focus_visible = true;
+                            if (p.sort_menu_open) {
+                                int cnt = (int)SORT_MODE_COUNT;
+                                int cur = (p.sort_menu_hover >= 0) ? p.sort_menu_hover : (int)p.sort_mode;
+                                p.sort_menu_hover = (cur + 1) % cnt;
+                                break;
+                            }
+                            delta = 1;
+                        } else if (ev.key.key == SDLK_RETURN || ev.key.key == SDLK_KP_ENTER) {
+                            if (p.sort_menu_open) {
+                                int chosen = (p.sort_menu_hover >= 0) ? p.sort_menu_hover : (int)p.sort_mode;
+                                p.sort_mode = (ChooserSortMode)chosen;
+                                apply_chooser_sort(&p);
+                                p.lib_offset = 0;
+                                p.sort_menu_open = false;
+                                p.sort_menu_hover = -1;
+                                break;
+                            }
+                            if (p.chooser_focus_visible && p.lib_selected_idx == -4) {
+                                if (p.download_pid <= 0) {
+                                    p.download_modal_open = true;
+                                    p.download_url[0] = '\0';
+                                    p.download_cursor = 0;
+                                    p.sort_menu_open = false;
+                                    p.sort_menu_hover = -1;
+                                    p.chooser_focus_visible = false;
+                                    SDL_StartTextInput(p.chooser_win);
+                                }
+                                break;
+                            }
+                            if (p.chooser_focus_visible && p.lib_selected_idx == -2) {
+                                p.chooser_edit_mode = !p.chooser_edit_mode;
+                                p.sort_menu_open = false;
+                                p.sort_menu_hover = -1;
+                                break;
+                            }
+                            if (p.chooser_focus_visible && p.lib_selected_idx == -3) {
+                                p.sort_menu_open = !p.sort_menu_open;
+                                p.sort_menu_hover = p.sort_menu_open ? (int)p.sort_mode : -1;
+                                break;
+                            }
+                            if (p.lib_selected_idx >= 0 && (size_t)p.lib_selected_idx < p.lib_count) {
+                                if (p.chooser_edit_mode) {
+                                    int idx = p.lib_selected_idx;
+                                    p.meta_edit_item_idx = idx;
+                                    p.meta_edit_field = 0;
+                                    snprintf(p.meta_edit_title, sizeof(p.meta_edit_title), "%s", p.lib_items[idx].title);
+                                    snprintf(p.meta_edit_artist, sizeof(p.meta_edit_artist), "%s", p.lib_items[idx].artist);
+                                    p.meta_edit_cursor = (int)strlen(p.meta_edit_title);
+                                    p.meta_editor_open = true;
+                                    SDL_StartTextInput(p.chooser_win);
+                                } else {
+                                    play_external_file_if_supported(&p, p.lib_items[p.lib_selected_idx].path);
+                                    close_music_chooser(&p);
+                                }
+                            }
+                            break;
+                        } else if (ev.key.key == SDLK_E) {
+                            p.chooser_edit_mode = !p.chooser_edit_mode;
+                            p.sort_menu_open = false;
+                            p.sort_menu_hover = -1;
+                            break;
+                        } else if (ev.key.key == SDLK_SLASH) {
+                            p.chooser_show_shortcuts = !p.chooser_show_shortcuts;
+                            p.chooser_shortcut_hover_idx = -1;
+                            int target_h = CHOOSER_H + (p.chooser_show_shortcuts ? 132 : 0);
+                            SDL_SetWindowMinimumSize(p.chooser_win, CHOOSER_W, target_h);
+                            SDL_SetWindowMaximumSize(p.chooser_win, CHOOSER_W, target_h);
+                            SDL_SetWindowSize(p.chooser_win, CHOOSER_W, target_h);
+                            break;
+                        } else if (ev.key.key == SDLK_ESCAPE) {
+                            if (p.sort_menu_open) {
+                                p.sort_menu_open = false;
+                                p.sort_menu_hover = -1;
+                            } else if (p.chooser_show_shortcuts) {
+                                p.chooser_show_shortcuts = false;
+                                p.chooser_shortcut_hover_idx = -1;
+                                SDL_SetWindowMinimumSize(p.chooser_win, CHOOSER_W, CHOOSER_H);
+                                SDL_SetWindowMaximumSize(p.chooser_win, CHOOSER_W, CHOOSER_H);
+                                SDL_SetWindowSize(p.chooser_win, CHOOSER_W, CHOOSER_H);
+                            } else {
+                                close_music_chooser(&p);
+                            }
+                            break;
+                        }
+
+                        if (delta != 0) {
+                            int count = (int)p.lib_count;
+                            if (is_tab) {
+                                /* Focus ring: Download (-4) -> Edit (-2) -> Sort (-3) -> Song 0..count-1 */
+                                int total = 3 + count;
+                                int pos;
+                                if (p.lib_selected_idx == -4) pos = 0;
+                                else if (p.lib_selected_idx == -2) pos = 1;
+                                else if (p.lib_selected_idx == -3) pos = 2;
+                                else if (p.lib_selected_idx >= 0 && p.lib_selected_idx < count) pos = 3 + p.lib_selected_idx;
+                                else pos = (delta < 0) ? 0 : (total - 1);
+
+                                pos = (pos + delta + total) % total;
+                                if (pos == 0) p.lib_selected_idx = -4;
+                                else if (pos == 1) p.lib_selected_idx = -2;
+                                else if (pos == 2) p.lib_selected_idx = -3;
+                                else p.lib_selected_idx = pos - 3;
+                            } else if (count > 0) {
+                                if (p.lib_selected_idx < 0) {
+                                    p.lib_selected_idx = (delta < 0) ? (count - 1) : 0;
+                                } else {
+                                    p.lib_selected_idx = (p.lib_selected_idx + delta + count) % count;
+                                }
+                            }
+
+                            if (p.lib_selected_idx >= 0) {
+                                if (p.lib_selected_idx < p.lib_offset) {
+                                    p.lib_offset = p.lib_selected_idx;
+                                } else if (p.lib_selected_idx >= p.lib_offset + CHOOSER_VISIBLE_ROWS) {
+                                    p.lib_offset = p.lib_selected_idx - CHOOSER_VISIBLE_ROWS + 1;
+                                }
+                            }
+                        }
+                        break;
+                    }
+
+                    default:
+                        break;
+                }
+                continue;
+            }
+
+            switch (ev.type) {
+                case SDL_EVENT_QUIT:
+                    running = false;
+                    break;
+                case SDL_EVENT_DROP_FILE:
+						    if (ev.drop.data && ev.drop.data[0]) {
+						        play_external_file_if_supported(&p, ev.drop.data);
+						    }
+						    break;
+								case SDL_EVENT_SYSTEM_THEME_CHANGED:
+								/* resolve_theme_palette() runs on each frame; ensure window size stays intact */
+								if (p.show_nerd_info) {
+				   		     apply_window_height(&p);
+								}
+								break;
+								case SDL_EVENT_MOUSE_WHEEL: {
+						    float mx = 0.0f, my = 0.0f;
+						    SDL_GetMouseState(&mx, &my);
+
+						    int win_w = WIN_W;
+						    SDL_GetWindowSize(p.window, &win_w, NULL);
+
+						    SDL_FRect vol_btns[10];
+						    get_volume_buttons(win_w, vol_btns);
+						    for (int i = 0; i < 10; i++) {
+						        if (point_in_rect(mx, my, &vol_btns[i])) {
+				            		int delta = (ev.wheel.y > 0) ? 10 : -10;
+						            set_player_volume(&p, p.volume + delta);
+				            		break;
+				        		}
+				    		}
+				    		break;
+								}
+                case SDL_EVENT_WINDOW_FOCUS_GAINED:
+                case SDL_EVENT_WINDOW_FOCUS_LOST:
+                case SDL_EVENT_WINDOW_RESIZED: {
+                    if (p.show_nerd_info) {
+                        apply_window_height(&p);
+                    }
+                    if (ev.type == SDL_EVENT_WINDOW_FOCUS_GAINED) {
+                        float mx = 0.0f;
+                        float my = 0.0f;
+                        SDL_GetMouseState(&mx, &my);
+                        update_hover_cursor(&p, mx, my);
+                    }
+                    break;
+                }
+
+                case SDL_EVENT_WINDOW_MOUSE_LEAVE:
+                    update_hover_cursor(&p, -1.0f, -1.0f);
+                    break;
+
+                case SDL_EVENT_MOUSE_MOTION:
+                    p.shortcut_hover_idx = -1;
+                    if (p.show_shortcuts) {
+                        int win_w = WIN_W;
+                        SDL_GetWindowSize(p.window, &win_w, NULL);
+                        float sc_top = p.show_nerd_info ? (float)WIN_H_NERD : (float)WIN_H;
+                        SDL_FRect sc_rects[16];
+                        get_shortcut_btn_rects(win_w, sc_top, MAIN_SHORTCUT_COUNT, sc_rects);
+                        for (int i = 0; i < MAIN_SHORTCUT_COUNT; i++) {
+                            if (point_in_rect(ev.motion.x, ev.motion.y, &sc_rects[i])) {
+                                p.shortcut_hover_idx = i;
+                                break;
+                            }
+                        }
+                    }
+                    if (p.shortcut_hover_idx >= 0) {
+                        if (p.cursor_hand && !p.using_hand_cursor) {
+                            p.using_hand_cursor = true;
+                            SDL_SetCursor(p.cursor_hand);
+                        }
+                    } else {
+                        update_hover_cursor(&p, ev.motion.x, ev.motion.y);
+                    }
+                    break;
+
+                case SDL_EVENT_MOUSE_BUTTON_DOWN:
+                    if (ev.button.button == SDL_BUTTON_LEFT) {
+                        update_hover_cursor(&p, ev.button.x, ev.button.y);
+                        handle_click(&p, ev.button.x, ev.button.y);
+                    }
+                    break;
+
+								case SDL_EVENT_KEY_DOWN:
+                    switch (ev.key.key) {
+												case SDLK_TAB: {
+                          bool shift = (ev.key.mod & SDL_KMOD_SHIFT) != 0;
+                          if (!p.focus_visible) {
+                              p.focus_visible = true;
+                              p.focus_idx = shift ? (FOCUS_COUNT - 1) : 0;
+                          } else if (shift) {
+                              p.focus_idx = (p.focus_idx - 1 + FOCUS_COUNT) % FOCUS_COUNT;
+                          } else {
+                              p.focus_idx = (p.focus_idx + 1) % FOCUS_COUNT;
+                          }
+                          break;
+                      }
+
+                        case SDLK_RETURN:
+	                      case SDLK_KP_ENTER:
+                          if (p.focus_visible && p.focus_idx >= 0 && p.focus_idx < FOCUS_COUNT) {
+                              int win_w = WIN_W;
+                              SDL_GetWindowSize(p.window, &win_w, NULL);
+                              SDL_FRect r = get_focus_rect(win_w, p.focus_idx);
+                              handle_click(&p, r.x + r.w * 0.5f, r.y + r.h * 0.5f);
+                          }
+                          break;
+
+                        case SDLK_SPACE:
+                          p.focus_visible = !p.focus_visible;
+                          break;
+
+                        case SDLK_LEFT:
+                            seek_relative(&p, -SKIP_SECONDS);
+                            break;
+
+                        case SDLK_RIGHT:
+                            seek_relative(&p, SKIP_SECONDS);
+                            break;
+
+                        case SDLK_UP:
+                        case SDLK_GREATER:
+                            step_track(&p, 1);
+                            break;
+
+                        case SDLK_DOWN:
+                        case SDLK_LESS:
+                            step_track(&p, -1);
+                            break;
+
+                        case SDLK_I:
+                            toggle_nerd_info(&p);
+                            break;
+
+                        case SDLK_SLASH:
+                            p.show_shortcuts = !p.show_shortcuts;
+                            p.shortcut_hover_idx = -1;
+                            apply_window_height(&p);
+                            break;
+
+                        case SDLK_Q:
+                        case SDLK_ESCAPE:
+                            running = false;
+                            break;
+
+                        default:
+                            break;
+                    }
+                    break;
+
+                default:
+                    break;
+            }
+            } while (SDL_PollEvent(&ev));
+        }
+        if (p.paused) {
+            if (paused_since_ms == 0) {
+                paused_since_ms = SDL_GetTicks();
+            } else if (p.headless && (SDL_GetTicks() - paused_since_ms) >= 60000ULL) {
+                save_resume_state(&p);
+                drop_mpris_connection(&p);
+                running = false;
+                break;
+            }
+        } else {
+            paused_since_ms = 0;
+        }
+
+        if (p.headless) {
+            headless_ipc_poll(&p, headless_fifo_fd);
+        }
+        if (p.mpris_ok && p.bus) {
+            sd_bus_message *m = NULL;
+            int prc;
+            while ((prc = sd_bus_process(p.bus, &m)) > 0) {
+                sd_bus_message_unref(m);
+                m = NULL;
+            }
+            if (prc < 0) {
+                fprintf(stderr, "sd_bus_process error: %s\n", strerror(-prc));
+                drop_mpris_connection(&p);
+            } else {
+                sd_bus_flush(p.bus);
+            }
+        }
+
+        if (p.download_pid > 0) {
+            int dl_status = 0;
+            pid_t done = waitpid(p.download_pid, &dl_status, WNOHANG);
+            if (done == p.download_pid) {
+                p.download_pid = -1;
+                if (WIFEXITED(dl_status) && WEXITSTATUS(dl_status) == 0) {
+                    snprintf(p.download_status, sizeof(p.download_status), "Download complete!");
+                    rescan_playlist(&p);
+                    if (p.chooser_win) {
+                        refresh_music_library(&p);
+                    }
+                } else {
+                    snprintf(p.download_status, sizeof(p.download_status), "Download failed");
+                }
+                ui_dirty = true;
+            }
+        }
+
+        uint64_t now_ms = SDL_GetTicks();
+        if (now_ms - p.last_scan_ms >= RESCAN_INTERVAL_MS) {
+            p.last_scan_ms = now_ms;
+            rescan_playlist(&p);
+        }
+
+        if (!p.paused) {
+            feed_audio(&p);
+        }
+
+        int cur_sec = (int)p.current_pos_sec;
+        if (cur_sec != last_drawn_sec) {
+            last_drawn_sec = cur_sec;
+            ui_dirty = true;
+        }
+
+        if (ui_dirty && !p.headless) {
+            render_ui(&p);
+            if (p.chooser_win) {
+                render_music_chooser(&p);
+            }
+            ui_dirty = false;
+        }
+    }
+
+    flush_text_cache_for_renderer(NULL);
+    stop_decoder(&p);
+    if (headless_fifo_fd >= 0) close(headless_fifo_fd);
+    headless_ipc_cleanup(&p);
+    save_resume_state(&p);
+    drop_mpris_connection(&p);
+    player_free_watch_roots(&p);
+    playlist_free(&p.playlist);
+
+		if (p.font) {
+		    TTF_CloseFont(p.font);
+		    p.font = NULL;
+		}
+		if (TTF_WasInit()) {
+		    TTF_Quit();
+		}
+    if (p.cursor_hand) {
+        SDL_DestroyCursor(p.cursor_hand);
+    }
+    if (p.stream) {
+        SDL_DestroyAudioStream(p.stream);
+    }
+    if (p.audio_dev) {
+        SDL_CloseAudioDevice(p.audio_dev);
+    }
+    if (p.renderer) {
+        if (p.renderer) SDL_DestroyRenderer(p.renderer);
+    }
+    if (p.window) {
+        if (p.window) SDL_DestroyWindow(p.window);
+    }
+    close_music_chooser(&p);
+    free_music_library(&p);
+    SDL_Quit();
+    return 0;
+}
