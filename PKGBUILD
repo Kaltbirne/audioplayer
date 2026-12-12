@@ -6,16 +6,19 @@ pkgdesc="Lightweight C audio player using SDL3 and FFmpeg for files and director
 arch=('x86_64')
 url="https://example.local/audioplayer"
 license=('MIT')
-depends=('sdl3' 'sdl3_ttf' 'ffmpeg')
+depends=('sdl3' 'sdl3_ttf' 'ffmpeg' 'systemd-libs')
 makedepends=('gcc')
 provides=('audioplayer')
-source=('audioPlayer.c' 'audioplayer.desktop')
-sha256sums=('SKIP' 'SKIP')
+source=('audioPlayer.c' 'audioplayer.desktop' 'headless_ipc.c' 'headless_ipc.h')
+sha256sums=('4966e49a782091d522611224d567695db6bc837176b9379e647c919b7974769a'
+            'c0341b917f41a340b1f661a76196dbcdf61020baefc606ce36db3e45f107449e'
+            'd9b37a32d2d93d92bd56e843119101136aea7a5f8debd5cc90c9d78748a4ea54'
+            '3092107762630dd82960e27887e76bf02ed8bd59b5a636df2455a0c92c57a0cd')
 options+=('!debug' 'strip')
 
 build() {
-    cd "$srcdir"
-    gcc -std=c17 -O2 -Wall -Wextra audioPlayer.c -o audioPlayer $(pkg-config --cflags --libs sdl3 sdl3-ttf) -lsystemd -lm
+  gcc -O2 -Wall -Wextra audioPlayer.c headless_ipc.c -o audioPlayer \
+    $(pkg-config --cflags --libs sdl3 sdl3-ttf libavformat libavcodec libavutil libswresample libsystemd) -lm
 }
 
 package() {
