@@ -21,6 +21,7 @@
 #include <sys/wait.h>
 #include <signal.h>
 #include <systemd/sd-bus.h>
+#include <poll.h>
 #include <unistd.h>
 
 #define WIN_W 640
@@ -28,7 +29,7 @@
 #define WIN_H_NERD 328
 #define SAMPLE_RATE 48000
 #define CHANNELS 2
-#define BYTES_PER_SAMPLE (CHANNELS * (int)sizeof(float))
+#define BYTES_PER_SAMPLE (CHANNELS * (int)sizeof(int16_t))
 #define SKIP_SECONDS 10.0
 #define RESCAN_INTERVAL_MS 10000
 
@@ -154,6 +155,7 @@ typedef struct {
     size_t shuffle_count;
     int shuffle_pos;
 		int volume;
+    uint64_t volume_hold_until_ns; /* ignore stale daemon volume until then */
     TTF_Font *font;
     bool focus_visible;
 
@@ -314,7 +316,7 @@ static void apply_ipc_state_to_player(Player *p, const PlayerIpcState *st) {
     p->paused = (strcmp(st->status, "Playing") != 0);
     p->current_pos_sec = st->posSec;
     p->shuffle_enabled = st->shuffle;
-    if (st->volume > 0.0) {
+    if (st->volume > 0.0 && SDL_GetTicksNS() >= p->volume_hold_until_ns) {
         p->volume = (int)(st->volume * 100.0 + 0.5);
     }
 
@@ -501,6 +503,53 @@ static int cmp_lib_last_added(const void *a, const void *b) {
         return (ia->added_at > ib->added_at) ? -1 : 1;
     }
     return cmp_lib_title_az(a, b);
+}
+
+/* The chooser's sort order is a user preference, so it lives in the config dir, not the cache. */
+static bool get_sort_mode_path(char *out, size_t out_sz) {
+    const char *xdg = getenv("XDG_CONFIG_HOME");
+    const char *home = getenv("HOME");
+    int n;
+    if (xdg && xdg[0]) {
+        n = snprintf(out, out_sz, "%s/audioPlayer/sort_mode", xdg);
+    } else if (home && home[0]) {
+        n = snprintf(out, out_sz, "%s/.config/audioPlayer/sort_mode", home);
+    } else {
+        return false;
+    }
+    return n > 0 && (size_t)n < out_sz;
+}
+
+static void save_sort_mode(ChooserSortMode mode) {
+    char path[PATH_MAX];
+    if (!get_sort_mode_path(path, sizeof(path))) return;
+
+    /* Create each missing parent directory */
+    for (char *slash = strchr(path + 1, '/'); slash; slash = strchr(slash + 1, '/')) {
+        *slash = '\0';
+        mkdir(path, 0700);
+        *slash = '/';
+    }
+
+    FILE *fp = fopen(path, "w");
+    if (!fp) return;
+    fprintf(fp, "%d\n", (int)mode);
+    fclose(fp);
+}
+
+static ChooserSortMode load_sort_mode(void) {
+    char path[PATH_MAX];
+    int mode = SORT_TITLE_AZ;
+    if (get_sort_mode_path(path, sizeof(path))) {
+        FILE *fp = fopen(path, "r");
+        if (fp) {
+            if (fscanf(fp, "%d", &mode) != 1 || mode < 0 || mode >= SORT_MODE_COUNT) {
+                mode = SORT_TITLE_AZ;
+            }
+            fclose(fp);
+        }
+    }
+    return (ChooserSortMode)mode;
 }
 
 static void apply_chooser_sort(Player *p) {
@@ -1050,7 +1099,7 @@ static void close_music_chooser(Player *p) {
         p->chooser_win = NULL;
     }
     p->chooser_win_id = 0;
-    p->lib_hover_idx = -1;
+    free_music_library(p);
 }
 
 static void open_music_chooser(Player *p) {
@@ -1209,24 +1258,26 @@ typedef struct {
 } ShortcutItem;
 
 static const ShortcutItem MAIN_SHORTCUTS[] = {
-    {"Space",       "Play / Pause"},
+    {"Space / .",   "Play / Pause"},
+    {"- / =",       "Volume down / up by 10%"},
     {"S",           "Toggle shuffle"},
     {"U",           "Toggle Bound / Unify mode"},
     {"Right Shift", "Toggle keyboard focus outline"},
-    {"Tab",         "Cycle focus across controls"},
+    {"Tab",         "Cycle focus (Shift reverses)"},
     {"Enter",       "Activate focused control"},
     {"Left/Right",  "Seek -10s / +10s"},
     {"Up/Down",     "Next / Previous track"},
     {"I",           "Toggle audio codec & file info"},
     {"/",           "Toggle this keybindings panel"},
-    {"Q / Esc",     "Quit audioPlayer"}
+    {"Q / Esc",     "Close window (music keeps playing)"}
 };
 
 #define MAIN_SHORTCUT_COUNT ((int)(sizeof(MAIN_SHORTCUTS) / sizeof(MAIN_SHORTCUTS[0])))
 
 static const ShortcutItem CHOOSER_SHORTCUTS[] = {
-    {"Tab",       "Cycle focus across buttons & tracks"},
-    {"Up / Down", "Move selection up / down"},
+    {"Space",     "Toggle keyboard focus outline"},
+    {"Tab",       "Cycle focus (Shift reverses)"},
+    {"Up/Down, W/S", "Move selection up / down"},
     {"Enter",     "Play selected track"},
     {"E",         "Toggle edit metadata mode"},
     {"/",         "Toggle this keybindings panel"},
@@ -1349,8 +1400,16 @@ static void render_music_chooser(Player *p) {
         SDL_FRect r_out = {dl_btn.x - 2.0f, dl_btn.y - 2.0f, dl_btn.w + 4.0f, dl_btn.h + 4.0f};
         draw_rounded_rect(p->chooser_ren, &r_out, 7.0f, th.surface, th.knob, false, true);
     }
-    draw_text_on_renderer(p->chooser_ren, p->font, dl_btn.x + 10.0f, dl_btn.y + 4.0f,
-                          (p->download_pid > 0) ? "..." : "+", th.text_primary);
+    const char *dl_label = (p->download_pid > 0) ? "..." : "+";
+    int dl_w = (int)strlen(dl_label) * 8;
+    int dl_h = 8;
+    if (p->font) {
+        TTF_GetStringSize(p->font, dl_label, 0, &dl_w, &dl_h);
+    }
+    draw_text_on_renderer(p->chooser_ren, p->font,
+                          dl_btn.x + floorf((dl_btn.w - (float)dl_w) * 0.5f),
+                          dl_btn.y + floorf((dl_btn.h - (float)dl_h) * 0.5f),
+                          dl_label, th.text_primary);
 
     /* Top-right: Edit toggle */
     bool edit_focused = (p->chooser_focus_visible && p->lib_selected_idx == -2);
@@ -1630,6 +1689,54 @@ static void set_player_volume(Player *p, int new_vol) {
     }
 }
 
+/* Volume change made in this window: apply it here and forward it to the daemon. */
+static void change_volume_from_ui(Player *p, int new_vol) {
+    set_player_volume(p, new_vol);
+    if (p->bound_mode) {
+        headless_send_cmd("set_volume %.4f", (double)p->volume / 100.0);
+        /* The daemon's state file lags by a few hundred ms */
+        p->volume_hold_until_ns = SDL_GetTicksNS() + 600000000ULL;
+    }
+}
+
+/* Pill-shaped bar built from whole-pixel rows, so fill, dividers and border line up exactly. */
+static void draw_volume_bar(SDL_Renderer *ren, SDL_FRect bar, float fill_w, ThemePalette th) {
+    int w = (int)bar.w;
+    int h = (int)bar.h;
+    float r = (float)h * 0.5f;
+
+    for (int row = 0; row < h; row++) {
+        float dy = (float)row + 0.5f - r;
+        int inset = (int)(r - sqrtf(r * r - dy * dy) + 0.5f);
+        SDL_FRect outer = {bar.x + (float)inset, bar.y + (float)row, (float)(w - 2 * inset), 1.0f};
+        SDL_SetRenderDrawColor(ren, th.border.r, th.border.g, th.border.b, th.border.a);
+        SDL_RenderFillRect(ren, &outer);
+
+        if (row == 0 || row == h - 1) continue;
+
+        /* Interior: the same pill shrunk by the 1px border */
+        float ir = r - 1.0f;
+        int in = 1 + (int)(ir - sqrtf(ir * ir - dy * dy) + 0.5f);
+        SDL_FRect inner = {bar.x + (float)in, outer.y, (float)(w - 2 * in), 1.0f};
+        SDL_SetRenderDrawColor(ren, th.surface.r, th.surface.g, th.surface.b, th.surface.a);
+        SDL_RenderFillRect(ren, &inner);
+
+        float filled = fminf(fill_w, (float)(w - in)) - (float)in;
+        if (filled > 0.0f) {
+            inner.w = filled;
+            SDL_SetRenderDrawColor(ren, th.accent.r, th.accent.g, th.accent.b, th.accent.a);
+            SDL_RenderFillRect(ren, &inner);
+        }
+    }
+
+    /* Dividers between the 10 segments */
+    SDL_SetRenderDrawColor(ren, th.bg.r, th.bg.g, th.bg.b, th.bg.a);
+    for (int i = 1; i < 10; i++) {
+        SDL_FRect tick = {bar.x + (float)i * (bar.w / 10.0f) - 1.0f, bar.y + 1.0f, 2.0f, bar.h - 2.0f};
+        SDL_RenderFillRect(ren, &tick);
+    }
+}
+
 static int mpris_open_file(sd_bus_message *m, void *userdata, sd_bus_error *ret_error) {
     (void)ret_error;
     Player *p = (Player *)userdata;
@@ -1685,7 +1792,7 @@ static bool forward_file_to_running_instance(const char *path) {
 }
 
 static SDL_FRect get_music_folder_btn(int win_w) {
-    float btn_w = 96.0f;
+    float btn_w = 86.0f;
     float btn_h = 28.0f;
     float x = (float)win_w - 24.0f - btn_w;
     float y = 20.0f;
@@ -1695,7 +1802,7 @@ static SDL_FRect get_music_folder_btn(int win_w) {
 
 static SDL_FRect get_unify_btn(int win_w) {
     SDL_FRect btn_music = get_music_folder_btn(win_w);
-    float btn_w = 88.0f;
+    float btn_w = 86.0f;
     float btn_h = btn_music.h;
     SDL_FRect r = {btn_music.x - btn_w - 8.0f, btn_music.y, btn_w, btn_h};
     return r;
@@ -2571,11 +2678,12 @@ static bool spawn_decoder(Player *p, const char *path, double start_sec) {
                 "ffmpeg",
                 "-nostdin",
                 "-v", "error",
+                "-threads", "1",
                 "-ss", seek_buf,
                 "-i", path,
                 "-vn",
-                "-f", "f32le",
-                "-acodec", "pcm_f32le",
+                "-f", "s16le",
+                "-acodec", "pcm_s16le",
                 "-ac", ch_buf,
                 "-ar", sr_buf,
                 "pipe:1",
@@ -2587,10 +2695,11 @@ static bool spawn_decoder(Player *p, const char *path, double start_sec) {
                 "ffmpeg",
                 "-nostdin",
                 "-v", "error",
+                "-threads", "1",
                 "-i", path,
                 "-vn",
-                "-f", "f32le",
-                "-acodec", "pcm_f32le",
+                "-f", "s16le",
+                "-acodec", "pcm_s16le",
                 "-ac", ch_buf,
                 "-ar", sr_buf,
                 "pipe:1",
@@ -2631,7 +2740,7 @@ static bool ensure_audio_device_open(Player *p) {
     if (p->audio_dev != 0) return true;
     SDL_AudioSpec spec;
     SDL_zero(spec);
-    spec.format = SDL_AUDIO_F32;
+    spec.format = SDL_AUDIO_S16;
     spec.channels = CHANNELS;
     spec.freq = SAMPLE_RATE;
     p->audio_dev = SDL_OpenAudioDevice(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec);
@@ -3019,17 +3128,21 @@ static void headless_write_state(Player *p) {
     json_escape_str(raw_artist, artist_esc, sizeof(artist_esc));
     json_escape_str(raw_path, path_esc, sizeof(path_esc));
     bool pcm_ready = (p->stream && SDL_GetAudioStreamQueued(p->stream) > 0);
-    FILE *f = fopen(tmp_path, "w");
-    if (!f) return;
-    fprintf(f, "{\"status\":\"%s\",\"title\":\"%s\",\"artist\":\"%s\",\"path\":\"%s\",\"posSec\":%.3f,\"lenSec\":%.3f,\"shuffle\":%s,\"volume\":%.2f,\"pid\":%d,\"pcmReady\":%s}\n",
+    static char last_json[2560];
+    char json[sizeof(last_json)];
+    snprintf(json, sizeof(json), "{\"status\":\"%s\",\"title\":\"%s\",\"artist\":\"%s\",\"path\":\"%s\",\"posSec\":%.3f,\"lenSec\":%.3f,\"shuffle\":%s,\"volume\":%.2f,\"pid\":%d,\"pcmReady\":%s}\n",
             status, title_esc, artist_esc, path_esc,
             p->current_pos_sec, p->meta.duration_sec,
             p->shuffle_enabled ? "true" : "false",
             (double)p->volume / 100.0,
             (int)getpid(),
             pcm_ready ? "true" : "false");
-    fclose(f);
-    rename(tmp_path, final_path);
+    if (strcmp(json, last_json) == 0) return; /* unchanged: skip the disk I/O */
+    FILE *f = fopen(tmp_path, "w");
+    if (!f) return;
+    fputs(json, f);
+    if (fclose(f) != 0) return;
+    if (rename(tmp_path, final_path) == 0) memcpy(last_json, json, sizeof(json));
 }
 
 static int g_daemon_lock_fd = -1;
@@ -3527,8 +3640,8 @@ static void session_tick(Player *p, bool *running) {
         }
     }
 
-    /* Periodically write state.json in headless or sync UI in bound mode (~80 ms) */
-    if ((now_ns - g_handoff.last_state_sync_ns) >= 80000000ULL) {
+    /* Periodically write state.json in headless or sync UI in bound mode (~200 ms) */
+    if ((now_ns - g_handoff.last_state_sync_ns) >= 190000000ULL) {
         g_handoff.last_state_sync_ns = now_ns;
         if (p->headless) {
             headless_write_state(p);
@@ -3571,10 +3684,7 @@ static void handle_click(Player *p, float x, float y) {
         if (point_in_rect(x, y, &vol_btns[i])) {
             int target_vol = (i + 1) * 10;
             int applied = (p->volume == target_vol) ? (i * 10) : target_vol;
-            set_player_volume(p, applied);
-            if (p->bound_mode) {
-                headless_send_cmd("set_volume %.4f", (double)applied / 100.0);
-            }
+            change_volume_from_ui(p, applied);
             return;
         }
     }
@@ -3865,43 +3975,7 @@ static void render_ui(Player *p) {
         vol_btns[9].x + vol_btns[9].w - vol_btns[0].x,
         vol_btns[0].h
     };
-    float pill_r = vol_bar.h * 0.5f;
-
-    /* 1. Unfilled pill background */
-    draw_rounded_rect(p->renderer, &vol_bar, pill_r, th.surface, th.border, true, false);
-
-    /* 2. Active volume fill up to active_steps (0..10) */
-    int active_steps = p->volume / 10;
-    if (active_steps > 0) {
-        float fill_w = (float)active_steps * vol_btns[0].w;
-        SDL_FRect fill_rect = {vol_bar.x, vol_bar.y, fill_w, vol_bar.h};
-
-        if (active_steps == 10) {
-            draw_rounded_rect(p->renderer, &fill_rect, pill_r, th.accent, th.border, true, false);
-        } else {
-            /* Clip to the active width so the left end is rounded and the right edge is flat */
-            SDL_Rect clip = {
-                (int)floorf(fill_rect.x),
-                (int)floorf(fill_rect.y),
-                (int)ceilf(fill_rect.w),
-                (int)ceilf(fill_rect.h) + 1
-            };
-            SDL_SetRenderClipRect(p->renderer, &clip);
-            draw_rounded_rect(p->renderer, &vol_bar, pill_r, th.accent, th.border, true, false);
-            SDL_SetRenderClipRect(p->renderer, NULL);
-        }
-    }
-
-    /* 3. Vertical divider lines between the 10 segments */
-    SDL_SetRenderDrawColor(p->renderer, th.bg.r, th.bg.g, th.bg.b, th.bg.a);
-    for (int i = 1; i < 10; i++) {
-        float div_x = vol_btns[i].x;
-        SDL_FRect tick = {div_x - 1.0f, vol_bar.y + 1.0f, 2.0f, vol_bar.h - 2.0f};
-        SDL_RenderFillRect(p->renderer, &tick);
-    }
-
-    /* 4. Single outer pill border */
-    draw_rounded_rect(p->renderer, &vol_bar, pill_r, th.surface, th.border, false, true);
+    draw_volume_bar(p->renderer, vol_bar, (float)(p->volume / 10) * vol_btns[0].w, th);
 
     if (p->focus_visible && p->focus_idx >= 0 && p->focus_idx < FOCUS_COUNT) {
       SDL_FRect frect = get_focus_rect(win_w, p->focus_idx);
@@ -3992,23 +4066,13 @@ static bool restore_resume_state(Player *p) {
         if (t1 && t2) {
             *t1 = 0;
             *t2 = 0;
-            int was_paused = atoi(line);
             double pos_sec = atof(t1 + 1);
             const char *saved_path = t2 + 1;
 
             for (size_t i = 0; i < p->playlist.count; i++) {
                 if (strcmp(p->playlist.items[i], saved_path) == 0) {
                     if (pos_sec < 0.0) pos_sec = 0.0;
-                    start_track_at(p, (int)i, pos_sec);
-                    if (p->headless) {
-                        p->paused = false;
-                        SDL_ResumeAudioDevice(p->audio_dev);
-                        mpris_notify_state(p);
-                    } else if (was_paused) {
-                        p->paused = true;
-                        SDL_PauseAudioDevice(p->audio_dev);
-                        mpris_notify_state(p);
-                    }
+                    start_track_at(p, (int)i, pos_sec); /* always resumes playing */
                     ok = true;
                     break;
                 }
@@ -4022,6 +4086,7 @@ static bool restore_resume_state(Player *p) {
 int main(int argc, char **argv) {
     SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "wayland,x11");
     SDL_SetHint(SDL_HINT_RENDER_VSYNC, "0");
+    SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, "2048");
 
     bool forwarded_any = false;
     for (int i = 1; i < argc; i++) {
@@ -4061,6 +4126,7 @@ int main(int argc, char **argv) {
     p.download_pid = -1;
     p.track_idx = -1;
     p.volume = 100;
+    p.sort_mode = load_sort_mode();
     p.last_scan_ms = SDL_GetTicks();
     p.focus_idx = 0;
     p.focus_visible = false;
@@ -4095,7 +4161,7 @@ int main(int argc, char **argv) {
     }
     SDL_AudioSpec spec;
     SDL_zero(spec);
-    spec.format = SDL_AUDIO_F32;
+    spec.format = SDL_AUDIO_S16;
     spec.channels = CHANNELS;
     spec.freq = SAMPLE_RATE;
 
@@ -4241,6 +4307,18 @@ int main(int argc, char **argv) {
         PlayerIpcState st = {0};
         if (headless_read_state(&p, &st) && st.pid > 1 && kill(st.pid, 0) == 0) {
             apply_ipc_state_to_player(&p, &st);
+            if (strcmp(st.status, "Paused") == 0) {
+                headless_send_cmd("play_pause");
+                p.paused = false;
+            } else if (strcmp(st.status, "Stopped") == 0 && p.playlist.count > 0) {
+                srand((unsigned int)(time(NULL) ^ (uintptr_t)getpid()));
+                p.track_idx = rand() % (int)p.playlist.count;
+                p.meta = fetch_track_meta(p.playlist.items[p.track_idx]);
+                headless_send_cmd("play_file 0.000|%s", p.playlist.items[p.track_idx]);
+                headless_send_cmd("fade_in");
+                p.paused = false;
+            }
+            session_defer_state_sync(250000000ULL);
         } else {
             p.bound_mode = false;
             p.headless_pid = 0;
@@ -4265,14 +4343,41 @@ int main(int argc, char **argv) {
     bool running = true;
     bool ui_dirty = true;
     int last_drawn_sec = -1;
-    uint64_t paused_since_ms = p.paused ? SDL_GetTicks() : 0;
+    uint64_t paused_since_ms = 0;
     while (running) {
-        int wait_ms = (p.paused && p.download_pid <= 0) ? 500 : 40;
-        if (ui_dirty) {
+        bool transitioning = g_handoff.ramp_active || g_handoff.handoff_phase != 0;
+        int wait_ms = transitioning ? 20
+                    : !p.paused ? 200
+                    : (p.headless && p.download_pid <= 0) ? 1000 : 500;
+        if (!p.headless && ui_dirty) {
             wait_ms = 0;
         }
         SDL_Event ev;
-        if (SDL_WaitEventTimeout(&ev, wait_ms)) {
+        if (p.headless) {
+            struct pollfd pfds[2];
+            nfds_t nfds = 0;
+            if (headless_fifo_fd >= 0) {
+                pfds[nfds].fd = headless_fifo_fd;
+                pfds[nfds].events = POLLIN;
+                pfds[nfds].revents = 0;
+                nfds++;
+            }
+            if (p.mpris_ok && p.bus) {
+                int bus_fd = sd_bus_get_fd(p.bus);
+                int bus_ev = sd_bus_get_events(p.bus);
+                if (bus_fd >= 0 && bus_ev >= 0) {
+                    pfds[nfds].fd = bus_fd;
+                    pfds[nfds].events = (short)bus_ev;
+                    pfds[nfds].revents = 0;
+                    nfds++;
+                }
+            }
+            if (nfds > 0) {
+                poll(pfds, nfds, wait_ms);
+            } else {
+                SDL_Delay((Uint32)wait_ms);
+            }
+        } else if (SDL_WaitEventTimeout(&ev, wait_ms)) {
             do {
             ui_dirty = true;
             if (p.chooser_win && ev.window.windowID == p.chooser_win_id) {
@@ -4596,6 +4701,7 @@ int main(int argc, char **argv) {
                                 SDL_FRect opt_r = get_chooser_sort_item_rect(win_w, i);
                                 if (point_in_rect(ev.button.x, ev.button.y, &opt_r)) {
                                     p.sort_mode = (ChooserSortMode)i;
+                                    save_sort_mode(p.sort_mode);
                                     apply_chooser_sort(&p);
                                     p.lib_offset = 0;
                                     p.lib_selected_idx = (p.lib_count > 0) ? 0 : -1;
@@ -4670,6 +4776,7 @@ int main(int argc, char **argv) {
                             if (p.sort_menu_open) {
                                 int chosen = (p.sort_menu_hover >= 0) ? p.sort_menu_hover : (int)p.sort_mode;
                                 p.sort_mode = (ChooserSortMode)chosen;
+                                save_sort_mode(p.sort_mode);
                                 apply_chooser_sort(&p);
                                 p.lib_offset = 0;
                                 p.sort_menu_open = false;
@@ -4806,23 +4913,29 @@ int main(int argc, char **argv) {
 								}
 								break;
 								case SDL_EVENT_MOUSE_WHEEL: {
-						    float mx = 0.0f, my = 0.0f;
-						    SDL_GetMouseState(&mx, &my);
+                    /* Touchpads send many fractional deltas: step once per whole notch */
+                    static float wheel_acc = 0.0f;
+                    float mx = 0.0f, my = 0.0f;
+                    SDL_GetMouseState(&mx, &my);
 
-						    int win_w = WIN_W;
-						    SDL_GetWindowSize(p.window, &win_w, NULL);
+                    int win_w = WIN_W;
+                    SDL_GetWindowSize(p.window, &win_w, NULL);
 
-						    SDL_FRect vol_btns[10];
-						    get_volume_buttons(win_w, vol_btns);
-						    for (int i = 0; i < 10; i++) {
-						        if (point_in_rect(mx, my, &vol_btns[i])) {
-				            		int delta = (ev.wheel.y > 0) ? 10 : -10;
-						            set_player_volume(&p, p.volume + delta);
-				            		break;
-				        		}
-				    		}
-				    		break;
-								}
+                    SDL_FRect vol_btns[10];
+                    get_volume_buttons(win_w, vol_btns);
+                    SDL_FRect vol_area = {vol_btns[0].x, vol_btns[0].y, 10.0f * vol_btns[0].w, vol_btns[0].h};
+                    if (!point_in_rect(mx, my, &vol_area)) {
+                        wheel_acc = 0.0f;
+                        break;
+                    }
+                    wheel_acc += ev.wheel.y;
+                    int notches = (int)wheel_acc;
+                    if (notches != 0) {
+                        wheel_acc -= (float)notches;
+                        change_volume_from_ui(&p, p.volume + notches * 10);
+                    }
+                    break;
+                }
                 case SDL_EVENT_WINDOW_FOCUS_GAINED:
                 case SDL_EVENT_WINDOW_FOCUS_LOST:
                 case SDL_EVENT_WINDOW_RESIZED: {
@@ -4958,6 +5071,13 @@ int main(int argc, char **argv) {
                             else step_track(&p, -1);
                             break;
 
+                        case SDLK_EQUALS:
+                        case SDLK_MINUS: {
+                            int step = (ev.key.key == SDLK_EQUALS) ? 10 : -10;
+                            change_volume_from_ui(&p, p.volume + step);
+                            break;
+                        }
+
                         case SDLK_I:
                             toggle_nerd_info(&p);
                             break;
@@ -4986,13 +5106,6 @@ int main(int argc, char **argv) {
             }
             } while (SDL_PollEvent(&ev));
         }
-        if (p.paused) {
-				    if (paused_since_ms == 0) {
-		    		    paused_since_ms = SDL_GetTicks();
-				    }
-				} else {
-				    paused_since_ms = 0;
-				}
         if (p.headless) {
             headless_ipc_poll(&p, headless_fifo_fd);
         }
@@ -5036,6 +5149,21 @@ int main(int argc, char **argv) {
             rescan_playlist(&p);
         }
 
+        /* Release the audio device after 5 s idle; the stream keeps its queued PCM. */
+        if (p.paused || p.bound_mode) {
+            if (paused_since_ms == 0) paused_since_ms = SDL_GetTicks();
+            if (p.audio_dev && !g_handoff.ramp_active && g_handoff.handoff_phase == 0 &&
+                SDL_GetTicks() - paused_since_ms >= 5000) {
+                SDL_CloseAudioDevice(p.audio_dev);
+                p.audio_dev = 0;
+            }
+        } else {
+            paused_since_ms = 0;
+            if (!p.audio_dev && ensure_audio_device_open(&p)) {
+                SDL_ResumeAudioDevice(p.audio_dev);
+            }
+        }
+
         if (!p.paused && !p.bound_mode) {
             feed_audio(&p);
         }
@@ -5046,10 +5174,12 @@ int main(int argc, char **argv) {
             ui_dirty = true;
         }
 
-        if (ui_dirty && !p.headless) {
-            render_ui(&p);
-            if (p.chooser_win) {
-                render_music_chooser(&p);
+        if (ui_dirty) {
+            if (!p.headless) {
+                render_ui(&p);
+                if (p.chooser_win) {
+                    render_music_chooser(&p);
+                }
             }
             ui_dirty = false;
         }
