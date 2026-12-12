@@ -1,0 +1,156 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Monochrome red audio player application icon featuring a calligraphic solid red treble clef over softly glowing sine waves">
+  <defs>
+    
+    <clipPath id="icon-clip">
+      <rect x="24" y="24" width="464" height="464" rx="108" ry="108" />
+    </clipPath>
+
+    
+    <radialGradient id="bg-surface" cx="50%" cy="48%" r="65%" fx="50%" fy="42%">
+      <stop offset="0%" stop-color="#2B0208" />
+      <stop offset="60%" stop-color="#190104" />
+      <stop offset="100%" stop-color="#0D0002" />
+    </radialGradient>
+
+    
+    <radialGradient id="center-glow" cx="50%" cy="52%" r="46%">
+      <stop offset="0%" stop-color="#7A091B" stop-opacity="0.32" />
+      <stop offset="65%" stop-color="#3B030C" stop-opacity="0.12" />
+      <stop offset="100%" stop-color="#0D0002" stop-opacity="0" />
+    </radialGradient>
+
+    
+    <linearGradient id="outer-border-grad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#610614" />
+      <stop offset="50%" stop-color="#47040E" />
+      <stop offset="100%" stop-color="#2E0208" />
+    </linearGradient>
+
+    
+    <linearGradient id="inner-rim-grad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FF2945" />
+      <stop offset="50%" stop-color="#F01835" />
+      <stop offset="100%" stop-color="#CC1029" />
+    </linearGradient>
+
+    
+    <linearGradient id="clef-fill" x1="20%" y1="0%" x2="80%" y2="100%">
+      <stop offset="0%" stop-color="#F51D39" />
+      <stop offset="55%" stop-color="#E61530" />
+      <stop offset="100%" stop-color="#D4112A" />
+    </linearGradient>
+
+    
+    <linearGradient id="clef-highlight" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FF6B7E" stop-opacity="0.7" />
+      <stop offset="45%" stop-color="#FF3B54" stop-opacity="0.2" />
+      <stop offset="100%" stop-color="#8F081A" stop-opacity="0.3" />
+    </linearGradient>
+
+    
+    <filter id="wave-glow-blur" x="-20%" y="-40%" width="140%" height="180%">
+      <feGaussianBlur stdDeviation="7" />
+    </filter>
+    <filter id="wave-core-blur" x="-20%" y="-40%" width="140%" height="180%">
+      <feGaussianBlur stdDeviation="3.5" />
+    </filter>
+
+    
+    <filter id="clef-shadow" x="-25%" y="-20%" width="150%" height="150%">
+      <feDropShadow dx="1" dy="8" stdDeviation="9" flood-color="#050001" flood-opacity="0.82" />
+      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#170003" flood-opacity="0.55" />
+    </filter>
+  </defs>
+
+  
+  <g clip-path="url(#icon-clip)">
+    
+    <rect x="24" y="24" width="464" height="464" fill="url(#bg-surface)" />
+    <rect x="24" y="24" width="464" height="464" fill="url(#center-glow)" />
+
+    
+    
+    <g filter="url(#wave-glow-blur)" opacity="0.55" fill="none" stroke="#6E0919" stroke-linecap="round">
+      <path d="M 16 196 C 58 176, 98 216, 140 196 C 182 176, 222 216, 264 196 C 306 176, 346 216, 388 196 C 430 176, 470 216, 504 196" stroke-width="10" />
+      <path d="M 16 242 C 58 218, 98 266, 140 242 C 182 218, 222 266, 264 242 C 306 218, 346 266, 388 242 C 430 218, 470 266, 504 242" stroke-width="13" />
+      <path d="M 16 292 C 58 264, 98 320, 140 292 C 182 264, 222 320, 264 292 C 306 264, 346 320, 388 292 C 430 264, 470 320, 504 292" stroke-width="16" />
+      <path d="M 16 344 C 58 312, 98 376, 140 344 C 182 312, 222 376, 264 344 C 306 312, 346 376, 388 344 C 430 312, 470 376, 504 344" stroke-width="18" />
+    </g>
+
+    
+    <g filter="url(#wave-core-blur)" fill="none" stroke-linecap="round">
+      
+      <path d="M 16 218 C 58 196, 98 240, 140 218 C 182 196, 222 240, 264 218 C 306 196, 346 240, 388 218 C 430 196, 470 240, 504 218" stroke="#090001" stroke-width="12" opacity="0.72" />
+      <path d="M 16 268 C 58 242, 98 294, 140 268 C 182 242, 222 294, 264 268 C 306 242, 346 294, 388 268 C 430 242, 470 294, 504 268" stroke="#080001" stroke-width="14" opacity="0.78" />
+      <path d="M 16 318 C 58 288, 98 348, 140 318 C 182 288, 222 348, 264 318 C 306 288, 346 348, 388 318 C 430 288, 470 348, 504 318" stroke="#060001" stroke-width="16" opacity="0.82" />
+      <path d="M 16 368 C 58 336, 98 400, 140 368 C 182 336, 222 400, 264 368 C 306 336, 346 400, 388 368 C 430 336, 470 400, 504 368" stroke="#050001" stroke-width="18" opacity="0.85" />
+
+      
+      <path d="M 16 196 C 58 176, 98 216, 140 196 C 182 176, 222 216, 264 196 C 306 176, 346 216, 388 196 C 430 176, 470 216, 504 196" stroke="#851023" stroke-width="3.5" opacity="0.45" />
+      <path d="M 16 242 C 58 218, 98 266, 140 242 C 182 218, 222 266, 264 242 C 306 218, 346 266, 388 242 C 430 218, 470 266, 504 242" stroke="#961328" stroke-width="4.5" opacity="0.55" />
+      <path d="M 16 292 C 58 264, 98 320, 140 292 C 182 264, 222 320, 264 292 C 306 264, 346 320, 388 292 C 430 264, 470 320, 504 292" stroke="#A6162E" stroke-width="5" opacity="0.62" />
+      <path d="M 16 344 C 58 312, 98 376, 140 344 C 182 312, 222 376, 264 344 C 306 312, 346 376, 388 344 C 430 312, 470 376, 504 344" stroke="#B31933" stroke-width="5.5" opacity="0.68" />
+    </g>
+
+    
+    <g filter="url(#clef-shadow)">
+      
+      <path fill="url(#clef-fill)" stroke="url(#clef-highlight)" stroke-width="0.8" stroke-linejoin="round" d="
+        M 266 91
+        C 284 91, 293 112, 291 140
+        C 289 167, 276 187, 258 208
+        L 265 249
+        C 295 249, 319 270, 319 296
+        C 319 321, 300 338, 278 341
+        L 285 385
+        C 289 408, 274 422, 252 422
+        C 233 422, 222 410, 222 394
+        C 222 380, 232 371, 244 371
+        C 255 371, 263 379, 263 390
+        C 263 400, 255 408, 245 408
+        C 241 408, 237 407, 234 405
+        C 238 412, 245 415, 253 415
+        C 270 415, 281 404, 278 386
+        L 272 342
+        C 226 344, 193 316, 193 277
+        C 193 243, 215 215, 247 183
+        C 242 152, 241 124, 246 106
+        C 250 95, 257 91, 266 91
+        Z
+
+        M 265 107
+        C 256 107, 251 124, 251 154
+        C 251 162, 252 170, 253 177
+        C 272 158, 282 142, 282 126
+        C 282 114, 275 107, 265 107
+        Z
+
+        M 249 202
+        C 222 230, 209 252, 209 277
+        C 209 310, 236 335, 271 335
+        L 261 261
+        C 244 262, 234 273, 234 288
+        C 234 303, 245 313, 259 313
+        C 261 313, 262 314, 262 315
+        C 262 317, 260 318, 257 318
+        C 239 318, 226 305, 226 286
+        C 226 266, 239 252, 259 249
+        L 249 202
+        Z
+
+        M 267 261
+        L 277 334
+        C 295 331, 309 316, 309 297
+        C 309 276, 291 261, 267 261
+        Z
+      " />
+    </g>
+  </g>
+
+  
+  
+  <rect x="33" y="33" width="446" height="446" rx="100" ry="100" fill="none" stroke="url(#inner-rim-grad)" stroke-width="6.5" />
+
+  
+  <rect x="24" y="24" width="464" height="464" rx="108" ry="108" fill="none" stroke="url(#outer-border-grad)" stroke-width="9" />
+</svg>

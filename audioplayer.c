@@ -198,6 +198,8 @@ static void playlist_free(Playlist *pl);
 static const char *basename_ptr(const char *path);
 static TrackMeta fetch_track_meta(const char *path);
 static void mpris_notify_state(Player *p);
+static void headless_send_cmd(const char *fmt, ...);
+static void session_defer_state_sync(uint64_t delay_ns);
 static void flush_text_cache_for_renderer(SDL_Renderer *ren);
 static void free_shuffle_order(Player *p);
 static void rebuild_shuffle_order(Player *p, int keep_track_idx);
@@ -311,22 +313,17 @@ static bool headless_read_state(Player *p, PlayerIpcState *out) {
 static void apply_ipc_state_to_player(Player *p, const PlayerIpcState *st) {
     p->paused = (strcmp(st->status, "Playing") != 0);
     p->current_pos_sec = st->posSec;
-    if (st->lenSec > 0.0) {
-        p->meta.duration_sec = st->lenSec;
-    }
     p->shuffle_enabled = st->shuffle;
     if (st->volume > 0.0) {
         p->volume = (int)(st->volume * 100.0 + 0.5);
     }
-    if (st->title[0]) {
-        snprintf(p->meta.title, sizeof(p->meta.title), "%.*s",
-                 (int)(sizeof(p->meta.title) - 1), st->title);
-    }
-    if (st->artist[0]) {
-        snprintf(p->meta.artist, sizeof(p->meta.artist), "%.*s",
-                 (int)(sizeof(p->meta.artist) - 1), st->artist);
-    }
-    if (st->path[0]) {
+
+    int next_idx = p->track_idx;
+    if (strcmp(st->status, "Stopped") == 0 && st->path[0] == 0) {
+        if (next_idx < 0 && p->playlist.count > 0) {
+            next_idx = 0;
+        }
+    } else if (st->path[0]) {
         int found = -1;
         for (size_t i = 0; i < p->playlist.count; i++) {
             if (strcmp(p->playlist.items[i], st->path) == 0) {
@@ -338,11 +335,34 @@ static void apply_ipc_state_to_player(Player *p, const PlayerIpcState *st) {
             found = (int)p->playlist.count - 1;
         }
         if (found >= 0) {
-            p->track_idx = found;
+            next_idx = found;
         }
     }
-    if (p->track_idx < 0 && p->playlist.count > 0) {
-        p->track_idx = 0;
+
+    if (next_idx < 0 && p->playlist.count > 0) {
+        next_idx = 0;
+    }
+
+    if (next_idx >= 0 && next_idx < (int)p->playlist.count) {
+        if (p->track_idx != next_idx || !p->meta.valid) {
+            p->track_idx = next_idx;
+            p->meta = fetch_track_meta(p->playlist.items[next_idx]);
+        }
+    } else {
+        p->track_idx = -1;
+        memset(&p->meta, 0, sizeof(p->meta));
+    }
+
+    if (st->lenSec > 0.0) {
+        p->meta.duration_sec = st->lenSec;
+    }
+    if (st->title[0]) {
+        snprintf(p->meta.title, sizeof(p->meta.title), "%.*s",
+                 (int)(sizeof(p->meta.title) - 1), st->title);
+    }
+    if (st->artist[0]) {
+        snprintf(p->meta.artist, sizeof(p->meta.artist), "%.*s",
+                 (int)(sizeof(p->meta.artist) - 1), st->artist);
     }
 }
 
@@ -1191,6 +1211,7 @@ typedef struct {
 static const ShortcutItem MAIN_SHORTCUTS[] = {
     {"Space",       "Play / Pause"},
     {"S",           "Toggle shuffle"},
+    {"U",           "Toggle Bound / Unify mode"},
     {"Right Shift", "Toggle keyboard focus outline"},
     {"Tab",         "Cycle focus across controls"},
     {"Enter",       "Activate focused control"},
@@ -1763,32 +1784,47 @@ static bool play_external_file_if_supported(Player *p, const char *path) {
         return false;
     }
 
-    /* Reuse existing playlist entry if already loaded */
+    int target_idx = -1;
     for (size_t i = 0; i < p->playlist.count; i++) {
         if (strcmp(p->playlist.items[i], path) == 0) {
-            start_track(p, (int)i);
-            return true;
+            target_idx = (int)i;
+            break;
         }
     }
 
-    /* Otherwise append to playlist and play */
-    size_t next_count = p->playlist.count + 1;
-    char **grown = realloc(p->playlist.items, next_count * sizeof(char *));
-    if (!grown) {
-        return false;
-    }
-    char *copy = strdup(path);
-    if (!copy) {
-        return false;
-    }
-    p->playlist.items = grown;
-    p->playlist.items[p->playlist.count] = copy;
-    p->playlist.count = next_count;
+    if (target_idx < 0) {
+        size_t next_count = p->playlist.count + 1;
+        char **grown = realloc(p->playlist.items, next_count * sizeof(char *));
+        if (!grown) {
+            return false;
+        }
+        char *copy = strdup(path);
+        if (!copy) {
+            return false;
+        }
+        p->playlist.items = grown;
+        p->playlist.items[p->playlist.count] = copy;
+        p->playlist.count = next_count;
+        target_idx = (int)(p->playlist.count - 1);
 
-    if (p->shuffle_enabled) {
-        rebuild_shuffle_order(p, (int)(p->playlist.count - 1));
+        if (p->shuffle_enabled) {
+            rebuild_shuffle_order(p, target_idx);
+        }
     }
-    start_track(p, (int)(p->playlist.count - 1));
+
+    if (p->bound_mode) {
+        p->track_idx = target_idx;
+        p->meta = fetch_track_meta(p->playlist.items[target_idx]);
+        p->current_pos_sec = 0.0;
+        p->paused = false;
+        record_track_listened(p->playlist.items[target_idx]);
+        session_defer_state_sync(250000000ULL);
+        headless_send_cmd("play_file 0.000|%s", p->playlist.items[target_idx]);
+        headless_send_cmd("fade_in");
+        return true;
+    }
+
+    start_track(p, target_idx);
     return true;
 }
 
@@ -2579,6 +2615,37 @@ static bool spawn_decoder(Player *p, const char *path, double start_sec) {
     return true;
 }
 
+static void close_audio_device_stream(Player *p) {
+    if (!p) return;
+    if (p->stream) {
+        SDL_ClearAudioStream(p->stream);
+    }
+    if (p->audio_dev) {
+        SDL_CloseAudioDevice(p->audio_dev);
+        p->audio_dev = 0;
+    }
+}
+
+static bool ensure_audio_device_open(Player *p) {
+    if (!p) return false;
+    if (p->audio_dev != 0) return true;
+    SDL_AudioSpec spec;
+    SDL_zero(spec);
+    spec.format = SDL_AUDIO_F32;
+    spec.channels = CHANNELS;
+    spec.freq = SAMPLE_RATE;
+    p->audio_dev = SDL_OpenAudioDevice(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec);
+    if (p->audio_dev == 0) {
+        return false;
+    }
+    if (p->stream && !SDL_BindAudioStream(p->audio_dev, p->stream)) {
+        SDL_CloseAudioDevice(p->audio_dev);
+        p->audio_dev = 0;
+        return false;
+    }
+    return true;
+}
+
 static void start_track_at(Player *p, int idx, double start_sec) {
     if (p->playlist.count == 0) {
         stop_decoder(p);
@@ -2607,13 +2674,18 @@ static void start_track_at(Player *p, int idx, double start_sec) {
         start_sec = 0.0;
     }
 
-    SDL_ClearAudioStream(p->stream);
+    ensure_audio_device_open(p);
+    if (p->stream) {
+        SDL_ClearAudioStream(p->stream);
+    }
     if (!spawn_decoder(p, p->playlist.items[p->track_idx], start_sec)) {
         p->decode_eof = true;
     }
 
     p->paused = false;
-    SDL_ResumeAudioDevice(p->audio_dev);
+    if (p->audio_dev) {
+        SDL_ResumeAudioDevice(p->audio_dev);
+    }
     mpris_notify_state(p);
 }
 
@@ -2624,8 +2696,15 @@ static void start_track(Player *p, int idx) {
 static int mpris_play(sd_bus_message *m, void *userdata, sd_bus_error *ret_error) {
     (void)ret_error;
     Player *p = (Player *)userdata;
-    if (p->pcm_fd < 0 && !p->decode_eof) {
-        start_track(p, p->track_idx >= 0 ? p->track_idx : 0);
+    if (p->pcm_fd < 0) {
+        if (p->track_idx < 0 && p->playlist.count > 0) {
+            srand((unsigned int)(time(NULL) ^ (uintptr_t)getpid()));
+            int next_idx = rand() % (int)p->playlist.count;
+            if (p->shuffle_enabled) rebuild_shuffle_order(p, next_idx);
+            start_track(p, next_idx);
+        } else {
+            start_track(p, p->track_idx >= 0 ? p->track_idx : 0);
+        }
     } else if (p->paused) {
         p->paused = false;
         SDL_ResumeAudioDevice(p->audio_dev);
@@ -2648,8 +2727,15 @@ static int mpris_pause(sd_bus_message *m, void *userdata, sd_bus_error *ret_erro
 static int mpris_play_pause(sd_bus_message *m, void *userdata, sd_bus_error *ret_error) {
     (void)ret_error;
     Player *p = (Player *)userdata;
-    if (p->pcm_fd < 0 && !p->decode_eof) {
-        start_track(p, p->track_idx >= 0 ? p->track_idx : 0);
+    if (p->pcm_fd < 0) {
+        if (p->track_idx < 0 && p->playlist.count > 0) {
+            srand((unsigned int)(time(NULL) ^ (uintptr_t)getpid()));
+            int next_idx = rand() % (int)p->playlist.count;
+            if (p->shuffle_enabled) rebuild_shuffle_order(p, next_idx);
+            start_track(p, next_idx);
+        } else {
+            start_track(p, p->track_idx >= 0 ? p->track_idx : 0);
+        }
     } else {
         p->paused = !p->paused;
         if (p->paused) {
@@ -2696,9 +2782,10 @@ static int mpris_get_metadata(sd_bus *bus, const char *path, const char *interfa
 
     const char *title = "";
     const char *artist = "";
-    char track_id[128] = "/org/mpris/MediaPlayer2/Track/0";
+    char track_id[128] = "/org/mpris/MediaPlayer2/TrackList/NoTrack";
 
-    if (p->playlist.count > 0 && p->track_idx >= 0 && p->track_idx < (int)p->playlist.count) {
+    bool is_stopped = (p->track_idx < 0 || (p->pcm_fd < 0 && p->decode_eof));
+    if (!is_stopped && p->playlist.count > 0 && p->track_idx >= 0 && p->track_idx < (int)p->playlist.count) {
         title = p->meta.title[0] ? p->meta.title : basename_ptr(p->playlist.items[p->track_idx]);
         artist = p->meta.artist[0] ? p->meta.artist : "";
         snprintf(track_id, sizeof(track_id), "/org/mpris/MediaPlayer2/Track/%d", p->track_idx);
@@ -2713,10 +2800,8 @@ static int mpris_get_metadata(sd_bus *bus, const char *path, const char *interfa
     r = sd_bus_message_append(reply, "{sv}", "xesam:title", "s", title);
     if (r < 0) return r;
 
-    if (artist[0] != '\0') {
-        r = sd_bus_message_append(reply, "{sv}", "xesam:artist", "as", 1, artist);
-        if (r < 0) return r;
-    }
+    r = sd_bus_message_append(reply, "{sv}", "xesam:artist", "as", 1, artist);
+    if (r < 0) return r;
 
     return sd_bus_message_close_container(reply);
 }
@@ -2835,6 +2920,10 @@ typedef struct {
 
 static SessionHandoffState g_handoff = { .ramp_factor = 1.0f };
 
+static void session_defer_state_sync(uint64_t delay_ns) {
+    g_handoff.last_state_sync_ns = SDL_GetTicksNS() + delay_ns;
+}
+
 static void session_ramp_start(float target_factor, bool pause_on_done) {
     g_handoff.ramp_active = true;
     g_handoff.ramp_start_ns = SDL_GetTicksNS();
@@ -2920,7 +3009,7 @@ static void headless_write_state(Player *p) {
     const char *raw_title = "";
     const char *raw_artist = "";
     const char *raw_path = "";
-    if (p->playlist.count > 0 && p->track_idx >= 0 && p->track_idx < (int)p->playlist.count) {
+    if (strcmp(status, "Stopped") != 0 && p->playlist.count > 0 && p->track_idx >= 0 && p->track_idx < (int)p->playlist.count) {
         raw_path = p->playlist.items[p->track_idx];
         raw_title = p->meta.title[0] ? p->meta.title : basename_ptr(raw_path);
         raw_artist = p->meta.artist[0] ? p->meta.artist : "";
@@ -2945,6 +3034,18 @@ static void headless_write_state(Player *p) {
 
 static int g_daemon_lock_fd = -1;
 static int g_gui_lock_fd = -1;
+
+static bool headless_gui_is_locked(void) {
+    char dir[256], lock_path[300];
+    headless_ipc_dir(dir, sizeof(dir));
+    snprintf(lock_path, sizeof(lock_path), "%s/gui.lock", dir);
+    int fd = open(lock_path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    bool locked = (flock(fd, LOCK_EX | LOCK_NB) < 0);
+    if (!locked) flock(fd, LOCK_UN);
+    close(fd);
+    return locked;
+}
 
 static bool headless_daemon_is_locked(void) {
     char dir[256], lock_path[300];
@@ -3011,7 +3112,16 @@ static void headless_ipc_poll(Player *p, int fifo_fd) {
     char *saveptr = NULL;
     for (char *line = strtok_r(buf, "\r\n", &saveptr); line; line = strtok_r(NULL, "\r\n", &saveptr)) {
         if (strcmp(line, "play_pause") == 0) {
-            if (p->pcm_fd < 0 && !p->decode_eof) start_track(p, p->track_idx >= 0 ? p->track_idx : 0);
+            if (p->pcm_fd < 0) {
+        if (p->track_idx < 0 && p->playlist.count > 0) {
+            srand((unsigned int)(time(NULL) ^ (uintptr_t)getpid()));
+            int next_idx = rand() % (int)p->playlist.count;
+            if (p->shuffle_enabled) rebuild_shuffle_order(p, next_idx);
+            start_track(p, next_idx);
+        } else {
+            start_track(p, p->track_idx >= 0 ? p->track_idx : 0);
+        }
+            }
             else {
                 p->paused = !p->paused;
                 if (p->paused) SDL_PauseAudioDevice(p->audio_dev);
@@ -3028,6 +3138,16 @@ static void headless_ipc_poll(Player *p, int fifo_fd) {
             double v = atof(line + 11);
             int iv = (v <= 1.001) ? (int)(v * 100.0 + 0.5) : (int)(v + 0.5);
             set_player_volume(p, iv);
+        } else if (strcmp(line, "stop") == 0 || strncmp(line, "stop_file ", 10) == 0) {
+            stop_decoder(p);
+            p->decode_eof = true;
+            close_audio_device_stream(p);
+            g_handoff.ramp_factor = 1.0f;
+            p->track_idx = -1;
+            memset(&p->meta, 0, sizeof(p->meta));
+            p->current_pos_sec = 0.0;
+            p->paused = true;
+            mpris_notify_state(p);
         } else if (strncmp(line, "play_file ", 10) == 0) {
             const char *payload = line + 10;
             const char *sep = strchr(payload, '|');
@@ -3050,6 +3170,9 @@ static void headless_ipc_poll(Player *p, int fifo_fd) {
                 start_track_at(p, idx, start_sec);
                 p->paused = true;
                 if (p->audio_dev) SDL_PauseAudioDevice(p->audio_dev);
+                g_handoff.ramp_factor = 1.0f;
+                if (p->stream) SDL_SetAudioStreamGain(p->stream, (float)p->volume / 100.0f);
+                mpris_notify_state(p);
             }
         } else if (strcmp(line, "fade_in") == 0) {
             p->paused = false;
@@ -3240,6 +3363,15 @@ static bool headless_fifo_ready(void) {
 }
 
 static void begin_handoff_to_bound(Player *p, bool quit_after) {
+    if (quit_after) {
+        stop_decoder(p);
+        p->decode_eof = true;
+        close_audio_device_stream(p);
+        p->track_idx = -1;
+        memset(&p->meta, 0, sizeof(p->meta));
+        p->current_pos_sec = 0.0;
+        p->paused = true;
+    }
     PlayerIpcState st = {0};
     bool running = headless_daemon_is_locked() ||
                    (headless_read_state(p, &st) && st.pid > 1 && kill(st.pid, 0) == 0);
@@ -3329,6 +3461,14 @@ static void session_tick(Player *p, bool *running) {
         if (daemon_up) {
             p->headless_pid = st.pid;
             headless_send_cmd("set_volume %.4f", (double)p->volume / 100.0);
+            if (g_handoff.quit_gui_after_handoff) {
+                headless_send_cmd("stop");
+                session_mpris_release(p);
+                headless_send_cmd("claim_mpris");
+                g_handoff.handoff_phase = 0;
+                *running = false;
+                return;
+            }
             if (p->playlist.count > 0 && p->track_idx >= 0 && p->track_idx < (int)p->playlist.count) {
                 headless_send_cmd("play_file %.3f|%s", p->current_pos_sec, p->playlist.items[p->track_idx]);
                 if (!p->paused) {
@@ -3457,7 +3597,16 @@ static void handle_click(Player *p, float x, float y) {
         } else if (point_in_rect(x, y, &btn_rew10)) {
             headless_send_cmd("seek %.1f", -(double)SKIP_SECONDS);
         } else if (point_in_rect(x, y, &btn_play)) {
-            headless_send_cmd("play_pause");
+            PlayerIpcState st = {0};
+            if (headless_read_state(p, &st) && strcmp(st.status, "Stopped") == 0 &&
+                p->track_idx >= 0 && p->track_idx < (int)p->playlist.count) {
+                g_handoff.last_state_sync_ns = SDL_GetTicksNS() + 250000000ULL;
+                p->paused = false;
+                headless_send_cmd("play_file 0.000|%s", p->playlist.items[p->track_idx]);
+                headless_send_cmd("fade_in");
+            } else {
+                headless_send_cmd("play_pause");
+            }
         } else if (point_in_rect(x, y, &btn_fwd10)) {
             headless_send_cmd("seek %.1f", (double)SKIP_SECONDS);
         } else if (point_in_rect(x, y, &btn_next)) {
@@ -3482,7 +3631,7 @@ static void handle_click(Player *p, float x, float y) {
     } else if (point_in_rect(x, y, &btn_rew10)) {
         seek_relative(p, -SKIP_SECONDS);
     } else if (point_in_rect(x, y, &btn_play)) {
-        if (p->pcm_fd < 0 && !p->decode_eof) {
+        if (p->pcm_fd < 0) {
             start_track(p, p->track_idx >= 0 ? p->track_idx : 0);
         } else {
             p->paused = !p->paused;
@@ -3608,7 +3757,7 @@ static void render_ui(Player *p) {
         p->paused ? "|>" : "||",
         "->",
         ">>",
-        p->shuffle_enabled ? "~>" : "->",
+        p->shuffle_enabled ? "≈=>" : "==>",
         p->show_nerd_info ? "Nerd: ON" : "Nerd: OFF"
     };
 
@@ -3673,9 +3822,10 @@ static void render_ui(Player *p) {
     }
 
 		SDL_FRect btn_unify = get_unify_btn(win_w);
-		SDL_Color u_fill = p->bound_mode ? th.active_btn : th.surface;
+		bool show_unify = p->bound_mode && !g_handoff.quit_gui_after_handoff;
+		SDL_Color u_fill = th.surface;
 		draw_rounded_rect(p->renderer, &btn_unify, 6.0f, u_fill, th.border, true, true);
-		const char *u_label = p->bound_mode ? "Unify" : "Bound";
+		const char *u_label = show_unify ? "Unify" : "Unified";
 		float uw = 0.0f, uh = 0.0f;
 		if (p->font) {
 		    int w = 0, h = 0;
@@ -4001,7 +4151,7 @@ int main(int argc, char **argv) {
         int r2 = sd_bus_add_object_vtable(p.bus, NULL, "/org/mpris/MediaPlayer2",
                                         "org.mpris.MediaPlayer2.Player", mpris_player_vtable, &p);
         uint64_t name_flags = SD_BUS_NAME_ALLOW_REPLACEMENT | SD_BUS_NAME_REPLACE_EXISTING;
-        int r3 = p.bound_mode ? 0 : sd_bus_request_name(p.bus, MPRIS_BUS_NAME, name_flags);
+        int r3 = (p.bound_mode || (p.headless && headless_gui_is_locked())) ? 0 : sd_bus_request_name(p.bus, MPRIS_BUS_NAME, name_flags);
         if (r1 >= 0 && r2 >= 0 && r3 >= 0) {
             sd_bus_flush(p.bus);
             p.mpris_ok = true;
@@ -4096,7 +4246,7 @@ int main(int argc, char **argv) {
             p.headless_pid = 0;
         }
     }
-    if (p.playlist.count > 0 && !p.bound_mode) {
+    if (p.playlist.count > 0 && !p.bound_mode && !(p.headless && headless_gui_is_locked())) {
         srand((unsigned int)(time(NULL) ^ (uintptr_t)&p ^ (uintptr_t)getpid()));
         bool restored = (path_arg_count == 0) ? restore_resume_state(&p) : false;
         if (restored) {
@@ -4638,7 +4788,7 @@ int main(int argc, char **argv) {
 
             switch (ev.type) {
                 case SDL_EVENT_QUIT:
-                    if (!p.headless && !p.bound_mode && !p.paused) {
+                    if (!p.headless && !p.bound_mode) {
                         begin_handoff_to_bound(&p, true);
                     } else {
                         running = false;
@@ -4752,7 +4902,16 @@ int main(int argc, char **argv) {
                         case SDLK_PERIOD:
                         case SDLK_SPACE:
                             if (p.bound_mode) {
-                                headless_send_cmd("play_pause");
+                                PlayerIpcState st = {0};
+                                if (headless_read_state(&p, &st) && strcmp(st.status, "Stopped") == 0 &&
+                                    p.track_idx >= 0 && p.track_idx < (int)p.playlist.count) {
+                                    g_handoff.last_state_sync_ns = SDL_GetTicksNS() + 250000000ULL;
+                                    p.paused = false;
+                                    headless_send_cmd("play_file 0.000|%s", p.playlist.items[p.track_idx]);
+                                    headless_send_cmd("fade_in");
+                                } else {
+                                    headless_send_cmd("play_pause");
+                                }
                             } else if (p.pcm_fd < 0 && !p.decode_eof) {
                                 start_track(&p, p.track_idx >= 0 ? p.track_idx : 0);
                             } else {
@@ -4769,6 +4928,10 @@ int main(int argc, char **argv) {
                         case SDLK_S:
                             if (p.bound_mode) headless_send_cmd("toggle_shuffle");
                             else toggle_shuffle(&p);
+                            break;
+
+                        case SDLK_U:
+                            toggle_session_bound_unify(&p);
                             break;
 
                         case SDLK_RSHIFT:
@@ -4807,9 +4970,12 @@ int main(int argc, char **argv) {
 
                         case SDLK_Q:
                         case SDLK_ESCAPE:
-                            running = false;
-                            break;
-
+                            if (!p.headless && !p.bound_mode) {
+												        begin_handoff_to_bound(&p, true);
+												    } else {
+												        running = false;
+												    }
+												    break;
                         default:
                             break;
                     }
@@ -4821,18 +4987,12 @@ int main(int argc, char **argv) {
             } while (SDL_PollEvent(&ev));
         }
         if (p.paused) {
-            if (paused_since_ms == 0) {
-                paused_since_ms = SDL_GetTicks();
-            } else if (p.headless && (SDL_GetTicks() - paused_since_ms) >= 60000ULL) {
-                save_resume_state(&p);
-                drop_mpris_connection(&p);
-                running = false;
-                break;
-            }
-        } else {
-            paused_since_ms = 0;
-        }
-
+				    if (paused_since_ms == 0) {
+		    		    paused_since_ms = SDL_GetTicks();
+				    }
+				} else {
+				    paused_since_ms = 0;
+				}
         if (p.headless) {
             headless_ipc_poll(&p, headless_fifo_fd);
         }
