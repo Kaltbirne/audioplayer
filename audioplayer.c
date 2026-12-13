@@ -24,9 +24,6 @@
 #include <poll.h>
 #include <unistd.h>
 
-#define WIN_W 640
-#define WIN_H 172
-#define WIN_H_NERD 328
 #define SAMPLE_RATE 48000
 #define CHANNELS 2
 #define BYTES_PER_SAMPLE (CHANNELS * (int)sizeof(int16_t))
@@ -47,6 +44,10 @@
 #define CHOOSER_VISIBLE_ROWS 10
 #define CHOOSER_H            ((int)(CHOOSER_LIST_TOP + (CHOOSER_VISIBLE_ROWS * CHOOSER_ROW_H) + CHOOSER_PAD))
 
+#define WIN_W CHOOSER_W
+#define WIN_H CHOOSER_H
+#define WIN_H_NERD (CHOOSER_H + 156)
+
 typedef enum {
     SORT_TITLE_AZ = 0,
     SORT_TITLE_ZA,
@@ -54,6 +55,10 @@ typedef enum {
     SORT_LAST_ADDED,
     SORT_RECENT_LISTENED,
     SORT_OLDEST_LISTENED,
+    SORT_ARTIST_AZ,
+    SORT_ARTIST_ZA,
+    SORT_LANGUAGE_AZ,
+    SORT_LANGUAGE_ZA,
     SORT_MODE_COUNT
 } ChooserSortMode;
 
@@ -61,6 +66,9 @@ typedef struct {
     char status[32];
     char title[512];
     char artist[512];
+    char nextTitle[256];
+    char nextArtist[256];
+    char nextPath[1024];
     char path[1024];
     double posSec;
     double lenSec;
@@ -74,6 +82,8 @@ typedef struct {
     char *path;
     char title[256];
     char artist[256];
+    char language[4];   /* ISO 639-2 code, or "" when unknown */
+    char source_key[256]; /* url_key() of the page it was downloaded from, or "" */
     char duration_str[16];
     time_t added_at;
     time_t last_listened;
@@ -106,19 +116,27 @@ typedef struct {
     char bitrate[64];
     char title[256];
     char artist[256];
+    char language[4];   /* ISO 639-2 code, or "" when unknown */
+    char source_key[256];
     double duration_sec;
     int64_t file_size;
 } TrackMeta;
 
 typedef struct {
-		SDL_Window *chooser_win;
-    SDL_Renderer *chooser_ren;
-    Uint32 chooser_win_id;
+    bool chooser_open;
+    uint64_t playlist_gen;
+    uint64_t lib_synced_gen;
     MusicLibraryItem *lib_items;
     size_t lib_count;
     size_t lib_cap;
     int lib_scroll_offset;
     int lib_hover_idx;
+    int *lib_filtered;
+    size_t lib_filtered_count;
+    size_t lib_filtered_cap;
+    bool chooser_search_active;
+    char chooser_search_query[128];
+    int chooser_search_cursor;
 
     bool headless;
     SDL_Window *window;
@@ -181,18 +199,47 @@ typedef struct {
     pid_t headless_pid;
 
 		bool chooser_edit_mode;      /* Toggled by top-right "Edit" button */
-    bool meta_editor_open;       /* Active inline modal for Title & Artist */
+    bool meta_editor_open;       /* Active inline modal for Title, Artist & Language */
     int meta_edit_item_idx;      /* Index in p->lib_items being edited */
-    int meta_edit_field;         /* 0 = Title, 1 = Artist */
+    int meta_edit_field;         /* 0 = Title, 1 = Artist, 2 = Language */
     char meta_edit_title[256];
     char meta_edit_artist[256];
+    char meta_edit_lang[4];
+    const char *meta_edit_error; /* Why the last save was refused, or NULL */
+    float meta_edit_scroll;      /* Pixels the focused field's text is shifted left */
     int meta_edit_cursor;        /* Byte offset in active meta_edit_* buffer */
+    char artist_suggestion[256]; /* Known artist offered while editing */
+    uint64_t suggest_checked_ms; /* Last time the Artist box was checked */
+
+    char next_cached_path[PATH_MAX];
+    char next_cached_title[256];
+    char next_cached_artist[256];
+    char ipc_next_title[256];
+    char ipc_next_artist[256];
 
     sd_bus *bus;
     bool mpris_ok;
 } Player;
 
 // Declarations
+static volatile sig_atomic_t g_signal_quit = 0;
+
+static void handle_termination_signal(int sig) {
+    (void)sig;
+    g_signal_quit = 1;
+}
+
+static void install_headless_signal_handlers(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handle_termination_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGHUP, &sa, NULL);
+}
+
 static void get_volume_buttons(int win_w, SDL_FRect out_btns[10]);
 static bool playlist_add(Playlist *pl, const char *path);
 static bool playlist_add_path(Playlist *pl, const char *path);
@@ -205,6 +252,8 @@ static void session_defer_state_sync(uint64_t delay_ns);
 static void flush_text_cache_for_renderer(SDL_Renderer *ren);
 static void free_shuffle_order(Player *p);
 static void rebuild_shuffle_order(Player *p, int keep_track_idx);
+static void sync_shuffle_pos_to_track(Player *p);
+static void pin_next_track_in_shuffle(Player *p, const char *next_path);
 static void stop_decoder(Player *p);
 static void start_track_at(Player *p, int idx, double start_sec);
 static void start_track(Player *p, int idx);
@@ -217,6 +266,164 @@ static ThemePalette resolve_theme_palette(void);
 static void draw_rounded_rect(SDL_Renderer *renderer, const SDL_FRect *rect,
                               float radius, SDL_Color fill, SDL_Color border,
                               bool draw_fill, bool draw_outline);
+
+/* Every ISO 639-2 language code, both the /B and /T forms, sorted. The second column is the
+ * ISO 639-1 code, listed only once per language (on the /T form). */
+static const struct { char code[4]; char code1[3]; } ISO639_2[] = {
+    {"aar","aa"}, {"abk","ab"}, {"ace",""}, {"ach",""}, {"ada",""}, {"ady",""},
+    {"afa",""}, {"afh",""}, {"afr","af"}, {"ain",""}, {"aka","ak"}, {"akk",""},
+    {"alb",""}, {"ale",""}, {"alg",""}, {"alt",""}, {"amh","am"}, {"ang",""},
+    {"anp",""}, {"apa",""}, {"ara","ar"}, {"arc",""}, {"arg","an"}, {"arm",""},
+    {"arn",""}, {"arp",""}, {"art",""}, {"arw",""}, {"asm","as"}, {"ast",""},
+    {"ath",""}, {"aus",""}, {"ava","av"}, {"ave","ae"}, {"awa",""}, {"aym","ay"},
+    {"aze","az"}, {"bad",""}, {"bai",""}, {"bak","ba"}, {"bal",""}, {"bam","bm"},
+    {"ban",""}, {"baq",""}, {"bas",""}, {"bat",""}, {"bej",""}, {"bel","be"},
+    {"bem",""}, {"ben","bn"}, {"ber",""}, {"bho",""}, {"bih","bh"}, {"bik",""},
+    {"bin",""}, {"bis","bi"}, {"bla",""}, {"bnt",""}, {"bod","bo"}, {"bos","bs"},
+    {"bra",""}, {"bre","br"}, {"btk",""}, {"bua",""}, {"bug",""}, {"bul","bg"},
+    {"bur",""}, {"byn",""}, {"cad",""}, {"cai",""}, {"car",""}, {"cat","ca"},
+    {"cau",""}, {"ceb",""}, {"cel",""}, {"ces","cs"}, {"cha","ch"}, {"chb",""},
+    {"che","ce"}, {"chg",""}, {"chi",""}, {"chk",""}, {"chm",""}, {"chn",""},
+    {"cho",""}, {"chp",""}, {"chr",""}, {"chu","cu"}, {"chv","cv"}, {"chy",""},
+    {"cmc",""}, {"cnr",""}, {"cop",""}, {"cor","kw"}, {"cos","co"}, {"cpe",""},
+    {"cpf",""}, {"cpp",""}, {"cre","cr"}, {"crh",""}, {"crp",""}, {"csb",""},
+    {"cus",""}, {"cym","cy"}, {"cze",""}, {"dak",""}, {"dan","da"}, {"dar",""},
+    {"day",""}, {"del",""}, {"den",""}, {"deu","de"}, {"dgr",""}, {"din",""},
+    {"div","dv"}, {"doi",""}, {"dra",""}, {"dsb",""}, {"dua",""}, {"dum",""},
+    {"dut",""}, {"dyu",""}, {"dzo","dz"}, {"efi",""}, {"egy",""}, {"eka",""},
+    {"ell","el"}, {"elx",""}, {"eng","en"}, {"enm",""}, {"epo","eo"}, {"est","et"},
+    {"eus","eu"}, {"ewe","ee"}, {"ewo",""}, {"fan",""}, {"fao","fo"}, {"fas","fa"},
+    {"fat",""}, {"fij","fj"}, {"fil",""}, {"fin","fi"}, {"fiu",""}, {"fon",""},
+    {"fra","fr"}, {"fre",""}, {"frm",""}, {"fro",""}, {"frr",""}, {"frs",""},
+    {"fry","fy"}, {"ful","ff"}, {"fur",""}, {"gaa",""}, {"gay",""}, {"gba",""},
+    {"gem",""}, {"geo",""}, {"ger",""}, {"gez",""}, {"gil",""}, {"gla","gd"},
+    {"gle","ga"}, {"glg","gl"}, {"glv","gv"}, {"gmh",""}, {"goh",""}, {"gon",""},
+    {"gor",""}, {"got",""}, {"grb",""}, {"grc",""}, {"gre",""}, {"grn","gn"},
+    {"gsw",""}, {"guj","gu"}, {"gwi",""}, {"hai",""}, {"hat","ht"}, {"hau","ha"},
+    {"haw",""}, {"heb","he"}, {"her","hz"}, {"hil",""}, {"him",""}, {"hin","hi"},
+    {"hit",""}, {"hmn",""}, {"hmo","ho"}, {"hrv","hr"}, {"hsb",""}, {"hun","hu"},
+    {"hup",""}, {"hye","hy"}, {"iba",""}, {"ibo","ig"}, {"ice",""}, {"ido","io"},
+    {"iii","ii"}, {"ijo",""}, {"iku","iu"}, {"ile","ie"}, {"ilo",""}, {"ina","ia"},
+    {"inc",""}, {"ind","id"}, {"ine",""}, {"inh",""}, {"ipk","ik"}, {"ira",""},
+    {"iro",""}, {"isl","is"}, {"ita","it"}, {"jav","jv"}, {"jbo",""}, {"jpn","ja"},
+    {"jpr",""}, {"jrb",""}, {"kaa",""}, {"kab",""}, {"kac",""}, {"kal","kl"},
+    {"kam",""}, {"kan","kn"}, {"kar",""}, {"kas","ks"}, {"kat","ka"}, {"kau","kr"},
+    {"kaw",""}, {"kaz","kk"}, {"kbd",""}, {"kha",""}, {"khi",""}, {"khm","km"},
+    {"kho",""}, {"kik","ki"}, {"kin","rw"}, {"kir","ky"}, {"kmb",""}, {"kok",""},
+    {"kom","kv"}, {"kon","kg"}, {"kor","ko"}, {"kos",""}, {"kpe",""}, {"krc",""},
+    {"krl",""}, {"kro",""}, {"kru",""}, {"kua","kj"}, {"kum",""}, {"kur","ku"},
+    {"kut",""}, {"lad",""}, {"lah",""}, {"lam",""}, {"lao","lo"}, {"lat","la"},
+    {"lav","lv"}, {"lez",""}, {"lim","li"}, {"lin","ln"}, {"lit","lt"}, {"lol",""},
+    {"loz",""}, {"ltz","lb"}, {"lua",""}, {"lub","lu"}, {"lug","lg"}, {"lui",""},
+    {"lun",""}, {"luo",""}, {"lus",""}, {"mac",""}, {"mad",""}, {"mag",""},
+    {"mah","mh"}, {"mai",""}, {"mak",""}, {"mal","ml"}, {"man",""}, {"mao",""},
+    {"map",""}, {"mar","mr"}, {"mas",""}, {"may",""}, {"mdf",""}, {"mdr",""},
+    {"men",""}, {"mga",""}, {"mic",""}, {"min",""}, {"mis",""}, {"mkd","mk"},
+    {"mkh",""}, {"mlg","mg"}, {"mlt","mt"}, {"mnc",""}, {"mni",""}, {"mno",""},
+    {"moh",""}, {"mon","mn"}, {"mos",""}, {"mri","mi"}, {"msa","ms"}, {"mul",""},
+    {"mun",""}, {"mus",""}, {"mwl",""}, {"mwr",""}, {"mya","my"}, {"myn",""},
+    {"myv",""}, {"nah",""}, {"nai",""}, {"nap",""}, {"nau","na"}, {"nav","nv"},
+    {"nbl","nr"}, {"nde","nd"}, {"ndo","ng"}, {"nds",""}, {"nep","ne"}, {"new",""},
+    {"nia",""}, {"nic",""}, {"niu",""}, {"nld","nl"}, {"nno","nn"}, {"nob","nb"},
+    {"nog",""}, {"non",""}, {"nor","no"}, {"nqo",""}, {"nso",""}, {"nub",""},
+    {"nwc",""}, {"nya","ny"}, {"nym",""}, {"nyn",""}, {"nyo",""}, {"nzi",""},
+    {"oci","oc"}, {"oji","oj"}, {"ori","or"}, {"orm","om"}, {"osa",""}, {"oss","os"},
+    {"ota",""}, {"oto",""}, {"paa",""}, {"pag",""}, {"pal",""}, {"pam",""},
+    {"pan","pa"}, {"pap",""}, {"pau",""}, {"peo",""}, {"per",""}, {"phi",""},
+    {"phn",""}, {"pli","pi"}, {"pol","pl"}, {"pon",""}, {"por","pt"}, {"pra",""},
+    {"pro",""}, {"pus","ps"}, {"que","qu"}, {"raj",""}, {"rap",""}, {"rar",""},
+    {"roa",""}, {"roh","rm"}, {"rom",""}, {"ron","ro"}, {"rum",""}, {"run","rn"},
+    {"rup",""}, {"rus","ru"}, {"sad",""}, {"sag","sg"}, {"sah",""}, {"sai",""},
+    {"sal",""}, {"sam",""}, {"san","sa"}, {"sas",""}, {"sat",""}, {"scn",""},
+    {"sco",""}, {"sel",""}, {"sem",""}, {"sga",""}, {"sgn",""}, {"shn",""},
+    {"sid",""}, {"sin","si"}, {"sio",""}, {"sit",""}, {"sla",""}, {"slk","sk"},
+    {"slo",""}, {"slv","sl"}, {"sma",""}, {"sme","se"}, {"smi",""}, {"smj",""},
+    {"smn",""}, {"smo","sm"}, {"sms",""}, {"sna","sn"}, {"snd","sd"}, {"snk",""},
+    {"sog",""}, {"som","so"}, {"son",""}, {"sot","st"}, {"spa","es"}, {"sqi","sq"},
+    {"srd","sc"}, {"srn",""}, {"srp","sr"}, {"srr",""}, {"ssa",""}, {"ssw","ss"},
+    {"suk",""}, {"sun","su"}, {"sus",""}, {"sux",""}, {"swa","sw"}, {"swe","sv"},
+    {"syc",""}, {"syr",""}, {"tah","ty"}, {"tai",""}, {"tam","ta"}, {"tat","tt"},
+    {"tel","te"}, {"tem",""}, {"ter",""}, {"tet",""}, {"tgk","tg"}, {"tgl","tl"},
+    {"tha","th"}, {"tib",""}, {"tig",""}, {"tir","ti"}, {"tiv",""}, {"tkl",""},
+    {"tlh",""}, {"tli",""}, {"tmh",""}, {"tog",""}, {"ton","to"}, {"tpi",""},
+    {"tsi",""}, {"tsn","tn"}, {"tso","ts"}, {"tuk","tk"}, {"tum",""}, {"tup",""},
+    {"tur","tr"}, {"tut",""}, {"tvl",""}, {"twi","tw"}, {"tyv",""}, {"udm",""},
+    {"uga",""}, {"uig","ug"}, {"ukr","uk"}, {"umb",""}, {"und",""}, {"urd","ur"},
+    {"uzb","uz"}, {"vai",""}, {"ven","ve"}, {"vie","vi"}, {"vol","vo"}, {"vot",""},
+    {"wak",""}, {"wal",""}, {"war",""}, {"was",""}, {"wel",""}, {"wen",""},
+    {"wln","wa"}, {"wol","wo"}, {"xal",""}, {"xho","xh"}, {"yao",""}, {"yap",""},
+    {"yid","yi"}, {"yor","yo"}, {"ypk",""}, {"zap",""}, {"zbl",""}, {"zen",""},
+    {"zgh",""}, {"zha","za"}, {"zho","zh"}, {"znd",""}, {"zul","zu"}, {"zun",""},
+    {"zxx",""}, {"zza",""},
+};
+
+/* Strict: `in` must be exactly a three-letter ISO 639-2 code (any case). */
+static bool iso639_2_lookup(const char *in, char out[4]) {
+    if (strlen(in) != 3) return false;
+    for (size_t i = 0; i < sizeof(ISO639_2) / sizeof(ISO639_2[0]); i++) {
+        if (strcasecmp(in, ISO639_2[i].code) == 0) {
+            memcpy(out, ISO639_2[i].code, 4);
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Lenient, for tags written by other programs: accepts "por", "POR", "pt" and "pt-BR".
+ * Anything unrecognised, and "und" (undetermined), comes out empty. */
+static void normalize_language_tag(const char *raw, char out[4]) {
+    out[0] = '\0';
+    size_t len = strcspn(raw, "-_;,/ ");
+    if (len == 3) {
+        char primary[4] = {raw[0], raw[1], raw[2], '\0'};
+        if (!iso639_2_lookup(primary, out) || strcmp(out, "und") == 0) out[0] = '\0';
+    } else if (len == 2) {
+        for (size_t i = 0; i < sizeof(ISO639_2) / sizeof(ISO639_2[0]); i++) {
+            if (ISO639_2[i].code1[0] && strncasecmp(raw, ISO639_2[i].code1, 2) == 0) {
+                memcpy(out, ISO639_2[i].code, 4);
+                return;
+            }
+        }
+    }
+}
+
+/* Reduces a URL to something comparable, so different links to one video match:
+ * YouTube links become "yt:<video id>"; others lose the scheme, "www.", fragment and last "/".
+ * Leaves `out` empty when `url` is not an http(s) link. */
+static void url_key(const char *url, char *out, size_t out_sz) {
+    out[0] = '\0';
+    while (*url == ' ') url++;
+    if (strncasecmp(url, "https://", 8) == 0) url += 8;
+    else if (strncasecmp(url, "http://", 7) == 0) url += 7;
+    else return;
+    if (strncasecmp(url, "www.", 4) == 0) url += 4;
+    else if (strncasecmp(url, "m.", 2) == 0) url += 2;
+    else if (strncasecmp(url, "music.youtube.", 14) == 0) url += 6;
+
+    const char *id = NULL;
+    if (strncasecmp(url, "youtu.be/", 9) == 0) {
+        id = url + 9;
+    } else if (strncasecmp(url, "youtube.com/", 12) == 0) {
+        const char *path = url + 12;
+        if (strncmp(path, "shorts/", 7) == 0) id = path + 7;
+        else if (strncmp(path, "embed/", 6) == 0 || strncmp(path, "live/", 5) == 0) id = strchr(path, '/') + 1;
+        else if (strncmp(path, "watch?", 6) == 0) {
+            const char *v = strstr(path, "?v=");
+            if (!v) v = strstr(path, "&v=");
+            if (v) id = v + 3;
+        }
+    }
+    if (id) {
+        int len = (int)strcspn(id, "?&#/ ");
+        if (len > 0) snprintf(out, out_sz, "yt:%.*s", len, id);
+        return;
+    }
+
+    size_t len = strcspn(url, "# ");
+    while (len > 0 && url[len - 1] == '/') len--;
+    /* A link too long to store whole would match its neighbours, so it gets no key */
+    if (len < out_sz) snprintf(out, out_sz, "%.*s", (int)len, url);
+}
 
 static void get_history_file_path(char *out, size_t out_sz) {
     const char *state_home = getenv("XDG_STATE_HOME");
@@ -305,6 +512,15 @@ static bool headless_read_state(Player *p, PlayerIpcState *out) {
     if ((val = json_find_key_val(buf, "artist")) && *val == '"') {
         sscanf(val + 1, "%511[^\"]", out->artist);
     }
+    if ((val = json_find_key_val(buf, "nextTitle")) && *val == '"') {
+        sscanf(val + 1, "%255[^\"]", out->nextTitle);
+    }
+    if ((val = json_find_key_val(buf, "nextArtist")) && *val == '"') {
+        sscanf(val + 1, "%255[^\"]", out->nextArtist);
+    }
+    if ((val = json_find_key_val(buf, "nextPath")) && *val == '"') {
+        sscanf(val + 1, "%1023[^\"]", out->nextPath);
+    }
     if ((val = json_find_key_val(buf, "path")) && *val == '"') {
         sscanf(val + 1, "%1023[^\"]", out->path);
     }
@@ -349,6 +565,7 @@ static void apply_ipc_state_to_player(Player *p, const PlayerIpcState *st) {
         if (p->track_idx != next_idx || !p->meta.valid) {
             p->track_idx = next_idx;
             p->meta = fetch_track_meta(p->playlist.items[next_idx]);
+            sync_shuffle_pos_to_track(p);
         }
     } else {
         p->track_idx = -1;
@@ -366,6 +583,8 @@ static void apply_ipc_state_to_player(Player *p, const PlayerIpcState *st) {
         snprintf(p->meta.artist, sizeof(p->meta.artist), "%.*s",
                  (int)(sizeof(p->meta.artist) - 1), st->artist);
     }
+    snprintf(p->ipc_next_title, sizeof(p->ipc_next_title), "%s", st->nextTitle);
+    snprintf(p->ipc_next_artist, sizeof(p->ipc_next_artist), "%s", st->nextArtist);
 }
 
 static void record_track_listened(const char *track_path) {
@@ -505,6 +724,50 @@ static int cmp_lib_last_added(const void *a, const void *b) {
     return cmp_lib_title_az(a, b);
 }
 
+/* Songs without an artist go last in both directions; each artist's songs run A-Z by title. */
+static int cmp_lib_artist(const void *a, const void *b, int direction) {
+    const MusicLibraryItem *ia = (const MusicLibraryItem *)a;
+    const MusicLibraryItem *ib = (const MusicLibraryItem *)b;
+    if (!ia->artist[0] != !ib->artist[0]) {
+        return ia->artist[0] ? -1 : 1;
+    }
+    int by_artist = strcasecmp(ia->artist, ib->artist);
+    if (by_artist != 0) {
+        return (by_artist < 0) ? -direction : direction;
+    }
+    return cmp_lib_title_az(a, b);
+}
+
+static int cmp_lib_artist_az(const void *a, const void *b) {
+    return cmp_lib_artist(a, b, 1);
+}
+
+static int cmp_lib_artist_za(const void *a, const void *b) {
+    return cmp_lib_artist(a, b, -1);
+}
+
+/* Ordered by code. Songs without a language go last in A-Z and first in Z-A; ties run A-Z by title. */
+static int cmp_lib_language(const void *a, const void *b, int direction) {
+    const MusicLibraryItem *ia = (const MusicLibraryItem *)a;
+    const MusicLibraryItem *ib = (const MusicLibraryItem *)b;
+    if (!ia->language[0] != !ib->language[0]) {
+        return ia->language[0] ? -direction : direction;
+    }
+    int by_language = strcmp(ia->language, ib->language);
+    if (by_language != 0) {
+        return (by_language < 0) ? -direction : direction;
+    }
+    return cmp_lib_title_az(a, b);
+}
+
+static int cmp_lib_language_az(const void *a, const void *b) {
+    return cmp_lib_language(a, b, 1);
+}
+
+static int cmp_lib_language_za(const void *a, const void *b) {
+    return cmp_lib_language(a, b, -1);
+}
+
 /* The chooser's sort order is a user preference, so it lives in the config dir, not the cache. */
 static bool get_sort_mode_path(char *out, size_t out_sz) {
     const char *xdg = getenv("XDG_CONFIG_HOME");
@@ -552,8 +815,56 @@ static ChooserSortMode load_sort_mode(void) {
     return (ChooserSortMode)mode;
 }
 
+static bool ci_contains(const char *haystack, const char *needle) {
+    if (!needle || !needle[0]) return true;
+    if (!haystack || !haystack[0]) return false;
+    size_t nlen = strlen(needle);
+    for (const char *h = haystack; *h; h++) {
+        size_t i = 0;
+        while (i < nlen && h[i] &&
+               tolower((unsigned char)h[i]) == tolower((unsigned char)needle[i])) {
+            i++;
+        }
+        if (i == nlen) return true;
+    }
+    return false;
+}
+
+static void chooser_rebuild_filter(Player *p) {
+    if (!p) return;
+    p->lib_filtered_count = 0;
+    if (p->lib_count == 0) {
+        p->lib_offset = 0;
+        p->lib_selected_idx = -1;
+        return;
+    }
+    if (p->lib_filtered_cap < p->lib_count) {
+        int *next = realloc(p->lib_filtered, p->lib_count * sizeof(int));
+        if (!next) return;
+        p->lib_filtered = next;
+        p->lib_filtered_cap = p->lib_count;
+    }
+    const char *q = p->chooser_search_query;
+    for (size_t i = 0; i < p->lib_count; i++) {
+        const MusicLibraryItem *it = &p->lib_items[i];
+        if (!q[0] || ci_contains(it->title, q) || ci_contains(it->artist, q) ||
+            ci_contains(basename_ptr(it->path), q)) {
+            p->lib_filtered[p->lib_filtered_count++] = (int)i;
+        }
+    }
+    p->lib_offset = 0;
+    if (p->lib_filtered_count == 0) {
+        if (p->lib_selected_idx >= 0) p->lib_selected_idx = -1;
+    } else if (p->lib_selected_idx >= (int)p->lib_filtered_count) {
+        p->lib_selected_idx = 0;
+    } else if (p->lib_selected_idx < 0 && q[0]) {
+        p->lib_selected_idx = 0;
+    }
+}
+
 static void apply_chooser_sort(Player *p) {
     if (p->lib_count <= 1) {
+        chooser_rebuild_filter(p);
         return;
     }
     int (*cmp_fn)(const void *, const void *) = cmp_lib_title_az;
@@ -563,10 +874,15 @@ static void apply_chooser_sort(Player *p) {
         case SORT_LAST_ADDED:      cmp_fn = cmp_lib_last_added;  break;
         case SORT_RECENT_LISTENED: cmp_fn = cmp_lib_recent;   break;
         case SORT_OLDEST_LISTENED: cmp_fn = cmp_lib_oldest;   break;
+        case SORT_ARTIST_AZ:       cmp_fn = cmp_lib_artist_az; break;
+        case SORT_ARTIST_ZA:       cmp_fn = cmp_lib_artist_za; break;
+        case SORT_LANGUAGE_AZ:     cmp_fn = cmp_lib_language_az; break;
+        case SORT_LANGUAGE_ZA:     cmp_fn = cmp_lib_language_za; break;
         case SORT_TITLE_AZ:
         default:                   cmp_fn = cmp_lib_title_az; break;
     }
     qsort(p->lib_items, p->lib_count, sizeof(MusicLibraryItem), cmp_fn);
+    chooser_rebuild_filter(p);
 }
 
 static const char *sort_mode_label(ChooserSortMode mode) {
@@ -577,20 +893,34 @@ static const char *sort_mode_label(ChooserSortMode mode) {
         case SORT_LAST_ADDED:     return "Last Added";
         case SORT_RECENT_LISTENED: return "Recently Listened";
         case SORT_OLDEST_LISTENED: return "Oldest Listened";
+        case SORT_ARTIST_AZ:       return "Artist (A-Z)";
+        case SORT_ARTIST_ZA:       return "Artist (Z-A)";
+        case SORT_LANGUAGE_AZ:     return "Language (A-Z)";
+        case SORT_LANGUAGE_ZA:     return "Language (Z-A)";
         default:                   return "Title (A-Z)";
     }
 }
 
-static SDL_FRect get_chooser_sort_btn_rect(int win_w) {
-    float btn_w = 216.0f;
+static SDL_FRect get_chooser_download_btn_rect(int win_w) {
+    (void)win_w;
     float btn_h = 28.0f;
-    SDL_FRect r = {
-        (float)win_w - CHOOSER_PAD - btn_w,
-        CHOOSER_PAD,
-        btn_w,
-        btn_h
-    };
-    return r;
+    return (SDL_FRect){CHOOSER_PAD, CHOOSER_PAD, btn_h, btn_h};
+}
+
+static SDL_FRect get_chooser_search_box_rect(int win_w) {
+    SDL_FRect dl_btn = get_chooser_download_btn_rect(win_w);
+    float w = (float)win_w >= 640.0f ? 190.0f : 130.0f;
+    return (SDL_FRect){dl_btn.x + dl_btn.w + 8.0f, dl_btn.y, w, dl_btn.h};
+}
+
+static SDL_FRect get_chooser_edit_toggle_rect(int win_w) {
+    SDL_FRect search_box = get_chooser_search_box_rect(win_w);
+    return (SDL_FRect){search_box.x + search_box.w + 8.0f, search_box.y, 72.0f, search_box.h};
+}
+
+static SDL_FRect get_chooser_sort_btn_rect(int win_w) {
+    SDL_FRect edit_btn = get_chooser_edit_toggle_rect(win_w);
+    return (SDL_FRect){edit_btn.x + edit_btn.w + 8.0f, edit_btn.y, 216.0f, edit_btn.h};
 }
 
 static SDL_FRect get_chooser_sort_item_rect(int win_w, int opt_idx) {
@@ -604,32 +934,24 @@ static SDL_FRect get_chooser_sort_item_rect(int win_w, int opt_idx) {
     return r;
 }
 
-static SDL_FRect get_chooser_edit_toggle_rect(int win_w) {
-    SDL_FRect sort_btn = get_chooser_sort_btn_rect(win_w);
-    float btn_w = 72.0f;
-    SDL_FRect r = {
-        sort_btn.x - 8.0f - btn_w,
-        sort_btn.y,
-        btn_w,
-        sort_btn.h
-    };
-    return r;
-}
-
-static SDL_FRect get_chooser_download_btn_rect(int win_w) {
-    SDL_FRect edit_btn = get_chooser_edit_toggle_rect(win_w);
-    float btn_w = edit_btn.h;
-    SDL_FRect r = {
-        edit_btn.x - 8.0f - btn_w,
-        edit_btn.y,
-        btn_w,
-        edit_btn.h
-    };
-    return r;
-}
-
 static void start_background_download(Player *p, const char *url) {
     if (!p || !url || !url[0] || p->download_pid > 0) {
+        return;
+    }
+
+    /* Compares against the already loaded library: no network, no extra processes */
+    char key[256];
+    url_key(url, key, sizeof(key));
+    for (size_t i = 0; key[0] && i < p->lib_count; i++) {
+        if (strcmp(p->lib_items[i].source_key, key) != 0) continue;
+        snprintf(p->download_status, sizeof(p->download_status), "Already downloaded");
+        /* Point at the song */
+        p->lib_selected_idx = (int)i;
+        if ((int)i < p->lib_offset || (int)i >= p->lib_offset + CHOOSER_VISIBLE_ROWS) {
+            p->lib_offset = (int)i;
+            int max_offset = (int)p->lib_count - CHOOSER_VISIBLE_ROWS;
+            if (p->lib_offset > max_offset) p->lib_offset = max_offset > 0 ? max_offset : 0;
+        }
         return;
     }
 
@@ -663,6 +985,7 @@ static void start_background_download(Player *p, const char *url) {
             dup2(devnull, STDERR_FILENO);
             if (devnull > STDERR_FILENO) close(devnull);
         }
+        /* --embed-metadata also writes the audio language whenever the site reports one */
         execlp("yt-dlp", "yt-dlp",
                "--no-playlist",
                "-x",
@@ -697,7 +1020,8 @@ static void draw_pencil_icon(SDL_Renderer *ren, SDL_FRect box, SDL_Color color) 
     SDL_RenderLine(ren, cx + 3.0f, cy - 5.0f, cx + 6.0f, cy - 2.0f);
 }
 
-static bool save_track_metadata_ffmpeg(Player *p, int lib_idx, const char *new_title, const char *new_artist) {
+static bool save_track_metadata_ffmpeg(Player *p, int lib_idx, const char *new_title, const char *new_artist,
+                                       const char *new_lang) {
     if (!p || lib_idx < 0 || (size_t)lib_idx >= p->lib_count) {
         return false;
     }
@@ -715,10 +1039,15 @@ static bool save_track_metadata_ffmpeg(Player *p, int lib_idx, const char *new_t
         return false;
     }
 
+    /* Leave the language tag alone unless it was edited, so a tag we don't recognise survives */
+    bool lang_changed = strcmp(new_lang, item->language) != 0;
+
     char title_arg[300];
     char artist_arg[300];
+    char lang_arg[16];
     snprintf(title_arg, sizeof(title_arg), "title=%s", new_title ? new_title : "");
     snprintf(artist_arg, sizeof(artist_arg), "artist=%s", new_artist ? new_artist : "");
+    snprintf(lang_arg, sizeof(lang_arg), "language=%s", new_lang);
 
     pid_t pid = fork();
     if (pid < 0) {
@@ -732,16 +1061,28 @@ static bool save_track_metadata_ffmpeg(Player *p, int lib_idx, const char *new_t
             dup2(devnull, STDERR_FILENO);
             if (devnull > STDERR_FILENO) close(devnull);
         }
-        execlp("ffmpeg", "ffmpeg", "-y", "-v", "error",
-               "-i", src_path,
-               "-vn", "-c:a", "copy",
-               "-map_metadata", "0",
-               "-map_metadata:s:a", "0:s:a",
-               "-metadata", title_arg,
-               "-metadata", artist_arg,
-               "-metadata:s:a:0", title_arg,
-               "-metadata:s:a:0", artist_arg,
-               tmp_path, (char *)NULL);
+        const char *argv[32] = {
+            "ffmpeg", "-y", "-v", "error",
+            "-i", src_path,
+            "-vn", "-c:a", "copy",
+            "-map_metadata", "0",
+            "-map_metadata:s:a", "0:s:a",
+            "-metadata", title_arg,
+            "-metadata", artist_arg,
+            "-metadata:s:a:0", title_arg,
+            "-metadata:s:a:0", artist_arg,
+        };
+        int argc = 0;
+        while (argv[argc]) argc++;
+        if (lang_changed) {
+            argv[argc++] = "-metadata";
+            argv[argc++] = lang_arg;
+            argv[argc++] = "-metadata:s:a:0";
+            argv[argc++] = lang_arg;
+        }
+        argv[argc++] = tmp_path;
+        argv[argc] = NULL;
+        execvp("ffmpeg", (char *const *)argv);
         _exit(127);
     }
 
@@ -763,6 +1104,7 @@ static bool save_track_metadata_ffmpeg(Player *p, int lib_idx, const char *new_t
         snprintf(item->title, sizeof(item->title), "%.*s", (int)(sizeof(item->title) - 1), basename_ptr(src_path));
     }
     snprintf(item->artist, sizeof(item->artist), "%.*s", (int)(sizeof(item->artist) - 1), new_artist ? new_artist : "");
+    snprintf(item->language, sizeof(item->language), "%s", new_lang);
     struct stat st_after;
     if (stat(item->path, &st_after) == 0) {
         item->added_at = st_after.st_mtime;
@@ -773,9 +1115,13 @@ static bool save_track_metadata_ffmpeg(Player *p, int lib_idx, const char *new_t
         strcmp(p->playlist.items[p->track_idx], src_path) == 0) {
         snprintf(p->meta.title, sizeof(p->meta.title), "%.*s", (int)(sizeof(p->meta.title) - 1), item->title);
         snprintf(p->meta.artist, sizeof(p->meta.artist), "%.*s", (int)(sizeof(p->meta.artist) - 1), item->artist);
+        memcpy(p->meta.language, item->language, sizeof(p->meta.language));
         mpris_notify_state(p);
     }
 
+    if (strcmp(p->next_cached_path, src_path) == 0) {
+        p->next_cached_path[0] = '\0';
+    }
     apply_chooser_sort(p);
     return true;
 }
@@ -790,13 +1136,13 @@ static SDL_FRect get_focus_rect(int win_w, int idx) {
     }
 
     static const SDL_FRect bottom_btns[7] = {
-        {24.0f,  108.0f, 68.0f, 40.0f}, /* 2: << */
-        {100.0f, 108.0f, 68.0f, 40.0f}, /* 3: <- */
-        {176.0f, 108.0f, 84.0f, 40.0f}, /* 4: Play/Pause */
-        {268.0f, 108.0f, 68.0f, 40.0f}, /* 5: -> */
-        {344.0f, 108.0f, 68.0f, 40.0f}, /* 6: >> */
-        {420.0f, 108.0f, 92.0f, 40.0f}, /* 7: Shuf */
-        {520.0f, 108.0f, 96.0f, 40.0f}  /* 8: Nerd */
+        {24.0f,  310.0f, 72.0f, 40.0f}, /* 2: << */
+        {104.0f, 310.0f, 72.0f, 40.0f}, /* 3: <- */
+        {184.0f, 310.0f, 96.0f, 40.0f}, /* 4: Play/Pause */
+        {288.0f, 310.0f, 72.0f, 40.0f}, /* 5: -> */
+        {368.0f, 310.0f, 72.0f, 40.0f}, /* 6: >> */
+        {448.0f, 310.0f, 100.0f, 40.0f}, /* 7: Shuf */
+        {556.0f, 310.0f, 100.0f, 40.0f}  /* 8: Nerd */
     };
     if (idx >= 2 && idx < FOCUS_COUNT) {
         return bottom_btns[idx - 2];
@@ -813,6 +1159,8 @@ typedef struct {
     char title[256];
     char artist[256];
     char duration_str[16];
+    char language[4];
+    char source_key[256];
 } MetaCacheEntry;
 
 typedef struct {
@@ -863,7 +1211,7 @@ static void load_meta_cache(MetaCache *mc) {
     FILE *f = fopen(cache_path, "r");
     if (!f) return;
 
-    char line[PATH_MAX + 600];
+    char line[PATH_MAX + 900];
     while (fgets(line, sizeof(line), f)) {
         size_t len = strlen(line);
         while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) {
@@ -889,6 +1237,15 @@ static void load_meta_cache(MetaCache *mc) {
         if (!t5) continue;
         *t5 = '\0';
 
+        /* Lines from before the language column are skipped, so those files get probed again */
+        char *t6 = strchr(t5 + 1, '\t');
+        if (!t6) continue;
+        *t6 = '\0';
+
+        char *t7 = strchr(t6 + 1, '\t');
+        if (!t7) continue;
+        *t7 = '\0';
+
         if (mc->count == mc->cap) {
             size_t next_cap = (mc->cap == 0) ? 128 : mc->cap * 2;
             MetaCacheEntry *grown = realloc(mc->items, next_cap * sizeof(MetaCacheEntry));
@@ -906,6 +1263,8 @@ static void load_meta_cache(MetaCache *mc) {
         snprintf(e->title, sizeof(e->title), "%s", t3 + 1);
         snprintf(e->artist, sizeof(e->artist), "%s", t4 + 1);
         snprintf(e->duration_str, sizeof(e->duration_str), "%s", t5 + 1);
+        snprintf(e->language, sizeof(e->language), "%s", t6 + 1);
+        snprintf(e->source_key, sizeof(e->source_key), "%s", t7 + 1);
         mc->count++;
     }
     fclose(f);
@@ -946,7 +1305,7 @@ static void save_meta_cache_from_library(const Player *p) {
     FILE *out = fopen(tmp_path, "w");
     if (!out) return;
 
-    char clean_path[PATH_MAX], clean_title[256], clean_artist[256], clean_dur[32];
+    char clean_path[PATH_MAX], clean_title[256], clean_artist[256], clean_dur[32], clean_key[256];
     for (size_t i = 0; i < p->lib_count; i++) {
         struct stat st;
         if (stat(p->lib_items[i].path, &st) != 0) continue;
@@ -954,9 +1313,10 @@ static void save_meta_cache_from_library(const Player *p) {
         sanitize_tsv_field(p->lib_items[i].title, clean_title, sizeof(clean_title));
         sanitize_tsv_field(p->lib_items[i].artist, clean_artist, sizeof(clean_artist));
         sanitize_tsv_field(p->lib_items[i].duration_str, clean_dur, sizeof(clean_dur));
-        fprintf(out, "%s\t%lld\t%lld\t%s\t%s\t%s\n",
+        sanitize_tsv_field(p->lib_items[i].source_key, clean_key, sizeof(clean_key));
+        fprintf(out, "%s\t%lld\t%lld\t%s\t%s\t%s\t%s\t%s\n",
                 clean_path, (long long)st.st_mtime, (long long)st.st_size,
-                clean_title, clean_artist, clean_dur);
+                clean_title, clean_artist, clean_dur, p->lib_items[i].language, clean_key);
     }
     fclose(out);
     rename(tmp_path, cache_path);
@@ -980,6 +1340,10 @@ static void free_music_library(Player *p) {
     p->lib_items = NULL;
     p->lib_count = 0;
     p->lib_cap = 0;
+    free(p->lib_filtered);
+    p->lib_filtered = NULL;
+    p->lib_filtered_count = 0;
+    p->lib_filtered_cap = 0;
     p->lib_scroll_offset = 0;
     p->lib_hover_idx = -1;
 }
@@ -1039,6 +1403,8 @@ static void scan_music_dir_recursive(Player *p, const char *dir_path, MetaCache 
                 snprintf(item->title, sizeof(item->title), "%s", cached->title);
                 snprintf(item->artist, sizeof(item->artist), "%s", cached->artist);
                 snprintf(item->duration_str, sizeof(item->duration_str), "%s", cached->duration_str);
+                memcpy(item->language, cached->language, sizeof(item->language));
+                memcpy(item->source_key, cached->source_key, sizeof(item->source_key));
             } else {
                 TrackMeta meta = fetch_track_meta(full);
                 if (meta.title[0] != '\0') {
@@ -1047,6 +1413,8 @@ static void scan_music_dir_recursive(Player *p, const char *dir_path, MetaCache 
                     snprintf(item->title, sizeof(item->title), "%.*s", (int)(sizeof(item->title) - 1), basename_ptr(full));
                 }
                 snprintf(item->artist, sizeof(item->artist), "%s", meta.artist);
+                memcpy(item->language, meta.language, sizeof(item->language));
+                memcpy(item->source_key, meta.source_key, sizeof(item->source_key));
                 format_clock(meta.duration_sec, item->duration_str, sizeof(item->duration_str));
                 if (mc) mc->dirty = true;
             }
@@ -1088,45 +1456,41 @@ static void refresh_music_library(Player *p) {
     apply_chooser_sort(p);
 }
 
+static void apply_window_height(Player *p);
+
 static void close_music_chooser(Player *p) {
-    if (p->chooser_ren) {
-        flush_text_cache_for_renderer(p->chooser_ren);
-        SDL_DestroyRenderer(p->chooser_ren);
-        p->chooser_ren = NULL;
+    if (p->window && (p->chooser_search_active || p->download_modal_open || p->meta_editor_open)) {
+        SDL_StopTextInput(p->window);
     }
-    if (p->chooser_win) {
-        SDL_DestroyWindow(p->chooser_win);
-        p->chooser_win = NULL;
+    p->chooser_search_active = false;
+    p->chooser_search_query[0] = '\0';
+    p->chooser_search_cursor = 0;
+    p->sort_menu_open = false;
+    p->sort_menu_hover = -1;
+    p->download_modal_open = false;
+    p->meta_editor_open = false;
+    p->chooser_show_shortcuts = false;
+    p->chooser_shortcut_hover_idx = -1;
+    p->chooser_open = false;
+    if (p->window) {
+        apply_window_height(p);
     }
-    p->chooser_win_id = 0;
-    free_music_library(p);
 }
 
 static void open_music_chooser(Player *p) {
-    if (p->chooser_win) {
-        SDL_RaiseWindow(p->chooser_win);
+    if (p->chooser_open) {
         return;
     }
 
-    refresh_music_library(p);
-
-    p->chooser_win = SDL_CreateWindow("Select Music", CHOOSER_W, CHOOSER_H, SDL_WINDOW_UTILITY);
-    if (!p->chooser_win) {
-        return;
-    }
-    SDL_SetWindowParent(p->chooser_win, p->window);
-    SDL_SetWindowMinimumSize(p->chooser_win, CHOOSER_W, CHOOSER_H);
-    SDL_SetWindowMaximumSize(p->chooser_win, CHOOSER_W, CHOOSER_H);
-
-    p->chooser_ren = SDL_CreateRenderer(p->chooser_win, NULL);
-    if (!p->chooser_ren) {
-        SDL_DestroyWindow(p->chooser_win);
-        p->chooser_win = NULL;
-        return;
+    if (p->lib_count == 0 || p->lib_synced_gen != p->playlist_gen) {
+        refresh_music_library(p);
+        p->lib_synced_gen = p->playlist_gen;
     }
 
-    p->chooser_win_id = SDL_GetWindowID(p->chooser_win);
+    p->chooser_open = true;
     p->chooser_focus_visible = false;
+    p->chooser_show_shortcuts = false;
+    p->chooser_shortcut_hover_idx = -1;
     p->sort_menu_open = false;
     p->sort_menu_hover = -1;
     p->lib_offset = 0;
@@ -1143,8 +1507,9 @@ static void open_music_chooser(Player *p) {
             p->lib_offset = p->lib_selected_idx - CHOOSER_VISIBLE_ROWS + 1;
         }
     }
-
-    SDL_ShowWindow(p->chooser_win);
+    if (p->window) {
+        apply_window_height(p);
+    }
 }
 
 #define TEXT_CACHE_CAP 64
@@ -1275,13 +1640,15 @@ static const ShortcutItem MAIN_SHORTCUTS[] = {
 #define MAIN_SHORTCUT_COUNT ((int)(sizeof(MAIN_SHORTCUTS) / sizeof(MAIN_SHORTCUTS[0])))
 
 static const ShortcutItem CHOOSER_SHORTCUTS[] = {
-    {"Space",     "Toggle keyboard focus outline"},
-    {"Tab",       "Cycle focus (Shift reverses)"},
+    {"Space",        "Toggle keyboard focus outline"},
+    {"Tab",          "Cycle focus (Shift reverses)"},
     {"Up/Down, W/S", "Move selection up / down"},
-    {"Enter",     "Play selected track"},
-    {"E",         "Toggle edit metadata mode"},
-    {"/",         "Toggle this keybindings panel"},
-    {"Esc",       "Close menu or chooser"}
+    {"Enter",        "Play selected track"},
+    {"F",            "Search by title or artist"},
+    {"D",            "Toggle download URL box"},
+    {"E",            "Toggle edit metadata mode"},
+    {"/",            "Toggle this keybindings panel"},
+    {"Q / Esc",      "Close menu or chooser"}
 };
 #define CHOOSER_SHORTCUT_COUNT ((int)(sizeof(CHOOSER_SHORTCUTS) / sizeof(CHOOSER_SHORTCUTS[0])))
 
@@ -1364,41 +1731,315 @@ static void render_shortcuts_panel(SDL_Renderer *ren, TTF_Font *font, ThemePalet
     }
 }
 
+#define ARTIST_SUGGEST_INTERVAL_MS 2000
+
+/* Picks the library spelling that best completes `typed`. A whole-name match (ignoring case)
+ * beats a longer name; within each group the artist used by the most other songs wins. */
+static const char *find_artist_suggestion(const Player *p, const char *typed) {
+    size_t len = strlen(typed);
+    if (len == 0) return "";
+
+    const char *best = "";
+    bool best_whole = false;
+    size_t best_count = 0;
+    for (size_t i = 0; i < p->lib_count; i++) {
+        const char *name = p->lib_items[i].artist;
+        if ((int)i == p->meta_edit_item_idx || SDL_strncasecmp(name, typed, len) != 0) continue;
+
+        bool whole = SDL_strcasecmp(name, typed) == 0;
+        size_t count = 0;
+        for (size_t j = 0; j < p->lib_count; j++) {
+            if ((int)j != p->meta_edit_item_idx && strcmp(p->lib_items[j].artist, name) == 0) count++;
+        }
+        if ((whole && !best_whole) || (whole == best_whole && count > best_count)) {
+            best = name;
+            best_whole = whole;
+            best_count = count;
+        }
+    }
+    return strcmp(best, typed) == 0 ? "" : best;
+}
+
+/* True when the stored suggestion still fits what is in the Artist box right now. */
+static bool artist_suggestion_visible(const Player *p) {
+    size_t len = strlen(p->meta_edit_artist);
+    return p->meta_editor_open && p->meta_edit_field == 1 && len > 0 &&
+           p->meta_edit_cursor == (int)len && p->artist_suggestion[0] &&
+           SDL_strncasecmp(p->artist_suggestion, p->meta_edit_artist, len) == 0 &&
+           strcmp(p->artist_suggestion, p->meta_edit_artist) != 0;
+}
+
+/* Called every main loop pass; returns true when the screen needs a redraw. */
+static bool artist_suggestion_tick(Player *p, uint64_t now_ms) {
+    if (!p->meta_editor_open) {
+        p->artist_suggestion[0] = '\0';
+        p->suggest_checked_ms = 0;
+        return false;
+    }
+    if (p->suggest_checked_ms != 0 && now_ms - p->suggest_checked_ms < ARTIST_SUGGEST_INTERVAL_MS) {
+        return false;
+    }
+    p->suggest_checked_ms = now_ms;
+
+    const char *found = find_artist_suggestion(p, p->meta_edit_artist);
+    if (strcmp(found, p->artist_suggestion) == 0) return false;
+    snprintf(p->artist_suggestion, sizeof(p->artist_suggestion), "%s", found);
+    return true;
+}
+
+typedef struct {
+    SDL_FRect modal, title, artist, language, save, cancel;
+} MetaEditorLayout;
+
+static MetaEditorLayout meta_editor_layout(int win_w) {
+    MetaEditorLayout l;
+    l.modal    = (SDL_FRect){70.0f, 80.0f, (float)win_w - 140.0f, 245.0f};
+    l.title    = (SDL_FRect){l.modal.x + 18.0f, l.modal.y + 48.0f, l.modal.w - 36.0f, 34.0f};
+    l.artist   = (SDL_FRect){l.title.x, l.modal.y + 98.0f, l.title.w, 34.0f};
+    l.language = (SDL_FRect){l.title.x, l.modal.y + 148.0f, l.title.w, 34.0f};
+    l.save     = (SDL_FRect){l.title.x, l.modal.y + 196.0f, 90.0f, 32.0f};
+    l.cancel   = (SDL_FRect){l.save.x + l.save.w + 10.0f, l.save.y, 96.0f, 32.0f};
+    return l;
+}
+
+/* The text buffer behind the focused editor field. */
+static char *meta_edit_buffer(Player *p) {
+    if (p->meta_edit_field == 2) return p->meta_edit_lang;
+    return (p->meta_edit_field == 1) ? p->meta_edit_artist : p->meta_edit_title;
+}
+
+static void meta_editor_focus(Player *p, int field) {
+    p->meta_edit_field = field;
+    p->meta_edit_cursor = (int)strlen(meta_edit_buffer(p));
+    p->meta_edit_scroll = 0.0f;
+}
+
+/* Letters, digits, apostrophes and any non-ASCII byte, so UTF-8 characters are never split. */
+static bool is_word_byte(unsigned char c) {
+    return c >= 128 || isalnum(c) || c == '\'';
+}
+
+/* Where Ctrl+Left lands: the start of this word, or of the one before. */
+static int word_left(const char *s, int pos) {
+    while (pos > 0 && !is_word_byte((unsigned char)s[pos - 1])) pos--;
+    while (pos > 0 && is_word_byte((unsigned char)s[pos - 1])) pos--;
+    return pos;
+}
+
+/* Where Ctrl+Right lands: the end of this word, or of the next one. */
+static int word_right(const char *s, int pos) {
+    while (s[pos] && !is_word_byte((unsigned char)s[pos])) pos++;
+    while (s[pos] && is_word_byte((unsigned char)s[pos])) pos++;
+    return pos;
+}
+
+static void meta_editor_open_item(Player *p, int idx) {
+    const MusicLibraryItem *item = &p->lib_items[idx];
+    p->meta_edit_item_idx = idx;
+    snprintf(p->meta_edit_title, sizeof(p->meta_edit_title), "%s", item->title);
+    snprintf(p->meta_edit_artist, sizeof(p->meta_edit_artist), "%s", item->artist);
+    snprintf(p->meta_edit_lang, sizeof(p->meta_edit_lang), "%s", item->language);
+    p->meta_edit_error = NULL;
+    meta_editor_focus(p, 0);
+    p->meta_editor_open = true;
+    if (p->window) SDL_StartTextInput(p->window);
+}
+
+static void meta_editor_close(Player *p) {
+    p->meta_editor_open = false;
+    if (p->window) SDL_StopTextInput(p->window);
+}
+
+/* The language box takes up to three ASCII letters and nothing else. */
+static void meta_editor_type_language(Player *p, const char *text) {
+    for (; *text; text++) {
+        unsigned char c = (unsigned char)*text;
+        size_t len = strlen(p->meta_edit_lang);
+        if (c >= 128 || !isalpha(c) || len + 1 >= sizeof(p->meta_edit_lang)) continue;
+        char *at = p->meta_edit_lang + p->meta_edit_cursor;
+        memmove(at + 1, at, len - (size_t)p->meta_edit_cursor + 1);
+        *at = (char)tolower(c);
+        p->meta_edit_cursor++;
+    }
+}
+
+/* Saves and closes the editor. A bad language code keeps it open with the reason shown. */
+static void meta_editor_save(Player *p) {
+    if (p->meta_edit_item_idx < 0 || (size_t)p->meta_edit_item_idx >= p->lib_count) {
+        meta_editor_close(p);
+        return;
+    }
+    const MusicLibraryItem *item = &p->lib_items[p->meta_edit_item_idx];
+
+    char lang[4] = "";
+    if (p->meta_edit_lang[0] && !iso639_2_lookup(p->meta_edit_lang, lang)) {
+        p->meta_edit_error = "Not an ISO 639-2 code";
+        meta_editor_focus(p, 2);
+        return;
+    }
+    if (strcmp(lang, "und") == 0) lang[0] = '\0';
+
+    const char *ext = strrchr(item->path, '.');
+    if (ext && strcasecmp(ext, ".aac") == 0 && strcmp(lang, item->language) != 0) {
+        p->meta_edit_error = ".aac files can't store tags";
+        meta_editor_focus(p, 2);
+        return;
+    }
+
+    if (save_track_metadata_ffmpeg(p, p->meta_edit_item_idx, p->meta_edit_title,
+                                   p->meta_edit_artist, lang)) {
+        save_meta_cache_from_library(p);
+    }
+    meta_editor_close(p);
+}
+
+/* The download dialog spans the chooser, just under the "+" button. */
+static SDL_FRect get_download_pop_rect(int win_w) {
+    SDL_FRect btn = get_chooser_download_btn_rect(win_w);
+    return (SDL_FRect){CHOOSER_PAD, btn.y + btn.h + 4.0f, (float)win_w - 2.0f * CHOOSER_PAD, 84.0f};
+}
+
+static float text_width(TTF_Font *font, const char *text, size_t len) {
+    int w = 0, h = 0;
+    if (len == 0) return 0.0f;
+    if (font && TTF_GetStringSize(font, text, len, &w, &h)) return (float)w;
+    return (float)len * 8.0f;
+}
+
+/* One editor field: a fixed label, then the value, scrolled so the cursor stays visible.
+ * `ghost` is optional grey text shown after the value. */
+static void draw_edit_field(Player *p, ThemePalette th, SDL_FRect box, const char *label,
+                            const char *value, int field, const char *ghost) {
+    bool focused = (p->meta_edit_field == field);
+    draw_rounded_rect(p->renderer, &box, 6.0f, th.surface,
+                      focused ? th.knob : th.border, true, true);
+    draw_text_on_renderer(p->renderer, p->font, box.x + 10.0f, box.y + 9.0f,
+                          label, th.text_primary);
+
+    float x = box.x + 10.0f + text_width(p->font, label, strlen(label));
+    float room = box.x + box.w - 10.0f - x;
+
+    char shown[300];
+    float scroll = 0.0f;
+    if (focused) {
+        int len = (int)strlen(value);
+        int cur = p->meta_edit_cursor;
+        if (cur < 0) cur = 0;
+        if (cur > len) cur = len;
+        snprintf(shown, sizeof(shown), "%.*s|%s", cur, value, value + cur);
+
+        /* Move the view only when the cursor would leave it */
+        float left = text_width(p->font, shown, (size_t)cur);
+        float right = text_width(p->font, shown, (size_t)cur + 1);
+        float total = text_width(p->font, shown, strlen(shown));
+        scroll = p->meta_edit_scroll;
+        if (right - scroll > room) scroll = right - room;
+        if (left < scroll) scroll = left;
+        /* Don't leave a gap at the end after deleting */
+        float max_scroll = total > room ? total - room : 0.0f;
+        if (scroll > max_scroll) scroll = max_scroll;
+        p->meta_edit_scroll = scroll;
+    } else {
+        snprintf(shown, sizeof(shown), "%s", value);
+    }
+
+    SDL_Rect clip = {(int)x, (int)box.y, (int)room + 1, (int)box.h};
+    SDL_SetRenderClipRect(p->renderer, &clip);
+    draw_text_on_renderer(p->renderer, p->font, x - scroll, box.y + 9.0f,
+                          shown, th.text_primary);
+    if (ghost) {
+        draw_text_on_renderer(p->renderer, p->font,
+                              x - scroll + text_width(p->font, shown, strlen(shown)),
+                              box.y + 9.0f, ghost, th.text_secondary);
+    }
+    SDL_SetRenderClipRect(p->renderer, NULL);
+}
+
 static void render_music_chooser(Player *p) {
-    if (!p->chooser_win || !p->chooser_ren) {
+    if (!p || !p->chooser_open || !p->window || !p->renderer) {
         return;
     }
 
     int win_w = CHOOSER_W;
     int win_h = CHOOSER_H;
-    SDL_GetWindowSize(p->chooser_win, &win_w, &win_h);
-
+    SDL_GetWindowSize(p->window, &win_w, &win_h);
 
     ThemePalette th = resolve_theme_palette();
-    SDL_SetRenderDrawColor(p->chooser_ren, th.bg.r, th.bg.g, th.bg.b, th.bg.a);
-    SDL_RenderClear(p->chooser_ren);
+    SDL_SetRenderDrawColor(p->renderer, th.bg.r, th.bg.g, th.bg.b, th.bg.a);
+    SDL_RenderClear(p->renderer);
 
-    /* Top-left: total songs count + download status */
+    /* Top bar: + / search / edit / sort / total of songs */
+    SDL_FRect search_box = get_chooser_search_box_rect(win_w);
+    SDL_FRect sort_btn_hdr = get_chooser_sort_btn_rect(win_w);
+
     char count_str[220];
-    if (p->download_status[0] != 0) {
+    if (p->chooser_search_query[0] != '\0') {
+        snprintf(count_str, sizeof(count_str), "%zu/%zu songs",
+                 p->lib_filtered_count, p->lib_count);
+    } else if (p->download_status[0] != 0) {
         snprintf(count_str, sizeof(count_str), "%zu %s | %s",
                  p->lib_count, (p->lib_count == 1) ? "song" : "songs", p->download_status);
     } else {
         snprintf(count_str, sizeof(count_str), "%zu %s",
                  p->lib_count, (p->lib_count == 1) ? "song" : "songs");
     }
-    draw_text_on_renderer(p->chooser_ren, p->font, CHOOSER_PAD, CHOOSER_PAD + 6.0f,
-                          count_str, th.text_secondary);
+    float count_left = sort_btn_hdr.x + sort_btn_hdr.w + 10.0f;
+    float count_right = (float)win_w - CHOOSER_PAD;
+    int count_clip_w = (int)(count_right - count_left);
+    if (count_clip_w > 16) {
+        float cw = text_width(p->font, count_str, strlen(count_str));
+        float cx = count_right - cw;
+        if (cx < count_left) cx = count_left;
+        SDL_Rect c_clip = {(int)count_left, (int)CHOOSER_PAD, count_clip_w, 32};
+        SDL_SetRenderClipRect(p->renderer, &c_clip);
+        draw_text_on_renderer(p->renderer, p->font, cx, CHOOSER_PAD + 6.0f,
+                              count_str, th.text_secondary);
+        SDL_SetRenderClipRect(p->renderer, NULL);
+    }
+
+    /* Search box */
+    bool search_focused = (p->chooser_focus_visible && p->lib_selected_idx == -5);
+    draw_rounded_rect(p->renderer, &search_box, 6.0f, th.surface,
+                      (p->chooser_search_active || search_focused) ? th.knob : th.border, true, true);
+    if (search_focused && !p->chooser_search_active) {
+        SDL_FRect r_out = {search_box.x - 2.0f, search_box.y - 2.0f, search_box.w + 4.0f, search_box.h + 4.0f};
+        draw_rounded_rect(p->renderer, &r_out, 7.0f, th.surface, th.knob, false, true);
+    }
+    SDL_Rect s_clip = {(int)search_box.x + 8, (int)search_box.y, (int)search_box.w - 16, (int)search_box.h};
+    SDL_SetRenderClipRect(p->renderer, &s_clip);
+    if (p->chooser_search_active) {
+        int slen = (int)strlen(p->chooser_search_query);
+        int scur = p->chooser_search_cursor;
+        if (scur < 0) scur = 0;
+        if (scur > slen) scur = slen;
+        char s_disp[140];
+        snprintf(s_disp, sizeof(s_disp), "%.*s|%s", scur, p->chooser_search_query, p->chooser_search_query + scur);
+        float scroll = 0.0f;
+        int bw = 0, bh = 0;
+        if (p->font && TTF_GetStringSize(p->font, s_disp, (size_t)scur + 1, &bw, &bh) &&
+            (float)bw > search_box.w - 18.0f) {
+            scroll = (float)bw - (search_box.w - 18.0f);
+        }
+        draw_text_on_renderer(p->renderer, p->font, search_box.x + 8.0f - scroll,
+                              search_box.y + 6.0f, s_disp, th.text_primary);
+    } else if (p->chooser_search_query[0] != '\0') {
+        draw_text_on_renderer(p->renderer, p->font, search_box.x + 8.0f,
+                              search_box.y + 6.0f, p->chooser_search_query, th.text_primary);
+    } else {
+        draw_text_on_renderer(p->renderer, p->font, search_box.x + 8.0f,
+                              search_box.y + 6.0f, "Search ...", th.text_secondary);
+    }
+    SDL_SetRenderClipRect(p->renderer, NULL);
 
     /* Top-right: Download button */
     bool dl_focused = (p->chooser_focus_visible && p->lib_selected_idx == -4);
     SDL_FRect dl_btn = get_chooser_download_btn_rect(win_w);
-    draw_rounded_rect(p->chooser_ren, &dl_btn, 6.0f,
+    draw_rounded_rect(p->renderer, &dl_btn, 6.0f,
                       (p->download_pid > 0 || p->download_modal_open) ? th.active_btn : th.surface,
                       dl_focused ? th.knob : th.border, true, true);
     if (dl_focused) {
         SDL_FRect r_out = {dl_btn.x - 2.0f, dl_btn.y - 2.0f, dl_btn.w + 4.0f, dl_btn.h + 4.0f};
-        draw_rounded_rect(p->chooser_ren, &r_out, 7.0f, th.surface, th.knob, false, true);
+        draw_rounded_rect(p->renderer, &r_out, 7.0f, th.surface, th.knob, false, true);
     }
     const char *dl_label = (p->download_pid > 0) ? "..." : "+";
     int dl_w = (int)strlen(dl_label) * 8;
@@ -1406,7 +2047,7 @@ static void render_music_chooser(Player *p) {
     if (p->font) {
         TTF_GetStringSize(p->font, dl_label, 0, &dl_w, &dl_h);
     }
-    draw_text_on_renderer(p->chooser_ren, p->font,
+    draw_text_on_renderer(p->renderer, p->font,
                           dl_btn.x + floorf((dl_btn.w - (float)dl_w) * 0.5f),
                           dl_btn.y + floorf((dl_btn.h - (float)dl_h) * 0.5f),
                           dl_label, th.text_primary);
@@ -1414,44 +2055,48 @@ static void render_music_chooser(Player *p) {
     /* Top-right: Edit toggle */
     bool edit_focused = (p->chooser_focus_visible && p->lib_selected_idx == -2);
     SDL_FRect edit_btn = get_chooser_edit_toggle_rect(win_w);
-    draw_rounded_rect(p->chooser_ren, &edit_btn, 6.0f,
+    draw_rounded_rect(p->renderer, &edit_btn, 6.0f,
                       p->chooser_edit_mode ? th.active_btn : th.surface,
                       edit_focused ? th.knob : th.border, true, true);
     if (edit_focused) {
         SDL_FRect r_out = {edit_btn.x - 2.0f, edit_btn.y - 2.0f, edit_btn.w + 2.0f, edit_btn.h + 4.0f};
-        draw_rounded_rect(p->chooser_ren, &r_out, 7.0f, th.surface, th.knob, false, true);
+        draw_rounded_rect(p->renderer, &r_out, 7.0f, th.surface, th.knob, false, true);
     }
-    draw_text_on_renderer(p->chooser_ren, p->font, edit_btn.x + 20.0f, edit_btn.y + 6.0f,
+    draw_text_on_renderer(p->renderer, p->font, edit_btn.x + 20.0f, edit_btn.y + 6.0f,
                           "Edit", th.text_primary);
 
     /* Top-right: Sort By button */
     bool sort_focused = (p->chooser_focus_visible && p->lib_selected_idx == -3);
     SDL_FRect sort_btn = get_chooser_sort_btn_rect(win_w);
-    draw_rounded_rect(p->chooser_ren, &sort_btn, 6.0f,
+    draw_rounded_rect(p->renderer, &sort_btn, 6.0f,
                       p->sort_menu_open ? th.active_btn : th.surface,
                       sort_focused ? th.knob : th.border, true, true);
     if (sort_focused) {
         SDL_FRect r_out = {sort_btn.x - 2.0f, sort_btn.y - 2.0f, sort_btn.w + 4.0f, sort_btn.h + 4.0f};
-        draw_rounded_rect(p->chooser_ren, &r_out, 7.0f, th.surface, th.knob, false, true);
+        draw_rounded_rect(p->renderer, &r_out, 7.0f, th.surface, th.knob, false, true);
     }
 
     char sort_btn_label[64];
     snprintf(sort_btn_label, sizeof(sort_btn_label), "Sort: %s %s",
              sort_mode_label(p->sort_mode), p->sort_menu_open ? "^" : "v");
-    draw_text_on_renderer(p->chooser_ren, p->font, sort_btn.x + 10.0f, sort_btn.y + 6.0f,
+    draw_text_on_renderer(p->renderer, p->font, sort_btn.x + 10.0f, sort_btn.y + 6.0f,
                           sort_btn_label, th.text_primary);
 
     if (p->lib_count == 0) {
-        draw_text_on_renderer(p->chooser_ren, p->font, CHOOSER_PAD, CHOOSER_LIST_TOP,
+        draw_text_on_renderer(p->renderer, p->font, CHOOSER_PAD, CHOOSER_LIST_TOP,
                               "No supported audio files found in ~/Music", th.text_secondary);
+    } else if (p->lib_filtered_count == 0) {
+        draw_text_on_renderer(p->renderer, p->font, CHOOSER_PAD, CHOOSER_LIST_TOP,
+                              "No matching songs", th.text_secondary);
     } else {
         for (int slot = 0; slot < CHOOSER_VISIBLE_ROWS; slot++) {
             int idx = p->lib_offset + slot;
-            if (idx < 0 || (size_t)idx >= p->lib_count) {
+            if (idx < 0 || (size_t)idx >= p->lib_filtered_count) {
                 break;
             }
 
-            const MusicLibraryItem *item = &p->lib_items[idx];
+            int lib_idx = p->lib_filtered[idx];
+            const MusicLibraryItem *item = &p->lib_items[lib_idx];
             float ry = CHOOSER_LIST_TOP + (float)slot * CHOOSER_ROW_H;
             SDL_FRect row_rect = {CHOOSER_PAD, ry, (float)win_w - 2.0f * CHOOSER_PAD, CHOOSER_ROW_H - 4.0f};
 
@@ -1461,21 +2106,21 @@ static void render_music_chooser(Player *p) {
 
             if (is_current || is_selected) {
                 SDL_Color fill = is_current ? th.active_btn : th.surface;
-                draw_rounded_rect(p->chooser_ren, &row_rect, 6.0f, fill, th.border, true, is_current);
+                draw_rounded_rect(p->renderer, &row_rect, 6.0f, fill, th.border, true, is_current);
             }
 
             if (is_selected && p->chooser_focus_visible) {
                 SDL_FRect outer_ring = {row_rect.x - 2.0f, row_rect.y - 2.0f, row_rect.w + 4.0f, row_rect.h + 4.0f};
                 SDL_FRect inner_ring = {row_rect.x - 1.0f, row_rect.y - 1.0f, row_rect.w + 2.0f, row_rect.h + 2.0f};
-                draw_rounded_rect(p->chooser_ren, &outer_ring, 7.0f, th.surface, th.knob, false, true);
-                draw_rounded_rect(p->chooser_ren, &inner_ring, 6.0f, th.surface, th.knob, false, true);
+                draw_rounded_rect(p->renderer, &outer_ring, 7.0f, th.surface, th.knob, false, true);
+                draw_rounded_rect(p->renderer, &inner_ring, 6.0f, th.surface, th.knob, false, true);
             }
+            /* artist/language/duration, leaving out whatever is unknown */
             char right_str[300];
-            if (item->artist[0] != '\0') {
-                snprintf(right_str, sizeof(right_str), "%s - %s", item->artist, item->duration_str);
-            } else {
-                snprintf(right_str, sizeof(right_str), "%s", item->duration_str);
-            }
+            snprintf(right_str, sizeof(right_str), "%s%s%s%s%s",
+                     item->artist, item->artist[0] ? "/" : "",
+                     item->language, item->language[0] ? "/" : "",
+                     item->duration_str);
 
             float rw = 0.0f, rh = 0.0f;
             float lh = 14.0f;
@@ -1498,22 +2143,22 @@ static void render_music_chooser(Player *p) {
             float left_x = row_rect.x + 12.0f;
             if (p->chooser_edit_mode) {
                 SDL_FRect pencil_rect = get_chooser_row_edit_rect(row_rect);
-                draw_rounded_rect(p->chooser_ren, &pencil_rect, 5.0f, th.surface, th.border, true, true);
-                draw_pencil_icon(p->chooser_ren, pencil_rect, th.text_primary);
+                draw_rounded_rect(p->renderer, &pencil_rect, 5.0f, th.surface, th.border, true, true);
+                draw_pencil_icon(p->renderer, pencil_rect, th.text_primary);
                 left_x = pencil_rect.x + pencil_rect.w + 10.0f;
             }
 
             int max_title_w = (int)(right_x - left_x - 16.0f);
             if (max_title_w > 16) {
                 SDL_Rect title_clip = {(int)left_x, (int)row_rect.y, max_title_w, (int)row_rect.h};
-                SDL_SetRenderClipRect(p->chooser_ren, &title_clip);
-                draw_text_on_renderer(p->chooser_ren, p->font, left_x,
+                SDL_SetRenderClipRect(p->renderer, &title_clip);
+                draw_text_on_renderer(p->renderer, p->font, left_x,
                                       row_rect.y + (row_rect.h - lh) * 0.5f,
                                       item->title, th.text_primary);
-                SDL_SetRenderClipRect(p->chooser_ren, NULL);
+                SDL_SetRenderClipRect(p->renderer, NULL);
             }
 
-            draw_text_on_renderer(p->chooser_ren, p->font, right_x,
+            draw_text_on_renderer(p->renderer, p->font, right_x,
                                   row_rect.y + (row_rect.h - rh) * 0.5f,
                                   right_str, th.text_secondary);
         }
@@ -1525,18 +2170,18 @@ static void render_music_chooser(Player *p) {
             sort_btn.w + 8.0f,
             (float)SORT_MODE_COUNT * 30.0f + 4.0f
         };
-        draw_rounded_rect(p->chooser_ren, &menu_bg, 8.0f, th.bg, th.border, true, true);
+        draw_rounded_rect(p->renderer, &menu_bg, 8.0f, th.bg, th.border, true, true);
 
         for (int i = 0; i < SORT_MODE_COUNT; i++) {
             SDL_FRect opt_r = get_chooser_sort_item_rect(win_w, i);
             bool active = ((int)p->sort_mode == i);
             bool hovered = (p->sort_menu_hover == i);
             if (active || hovered) {
-                draw_rounded_rect(p->chooser_ren, &opt_r, 6.0f,
+                draw_rounded_rect(p->renderer, &opt_r, 6.0f,
                                   active ? th.active_btn : th.surface,
                                   th.border, true, active);
             }
-            draw_text_on_renderer(p->chooser_ren, p->font, opt_r.x + 10.0f, opt_r.y + 6.0f,
+            draw_text_on_renderer(p->renderer, p->font, opt_r.x + 10.0f, opt_r.y + 6.0f,
                                   sort_mode_label((ChooserSortMode)i),
                                   active ? th.text_primary : th.text_secondary);
         }
@@ -1544,86 +2189,68 @@ static void render_music_chooser(Player *p) {
 
     if (p->meta_editor_open) {
         SDL_FRect dim = {0.0f, 0.0f, (float)win_w, (float)win_h};
-        SDL_SetRenderDrawBlendMode(p->chooser_ren, SDL_BLENDMODE_BLEND);
-        SDL_SetRenderDrawColor(p->chooser_ren, 0, 0, 0, 150);
-        SDL_RenderFillRect(p->chooser_ren, &dim);
+        SDL_SetRenderDrawBlendMode(p->renderer, SDL_BLENDMODE_BLEND);
+        SDL_SetRenderDrawColor(p->renderer, 0, 0, 0, 150);
+        SDL_RenderFillRect(p->renderer, &dim);
 
-        SDL_FRect modal = {70.0f, 105.0f, (float)win_w - 140.0f, 195.0f};
-        draw_rounded_rect(p->chooser_ren, &modal, 10.0f, th.bg, th.knob, true, true);
+        MetaEditorLayout ml = meta_editor_layout(win_w);
+        SDL_FRect modal = ml.modal;
+        draw_rounded_rect(p->renderer, &modal, 10.0f, th.bg, th.knob, true, true);
 
-        draw_text_on_renderer(p->chooser_ren, p->font, modal.x + 18.0f, modal.y + 14.0f,
-                              "Edit Metadata (Tab: Field | Enter: Save | Esc: Cancel)",
+        draw_text_on_renderer(p->renderer, p->font, modal.x + 18.0f, modal.y + 14.0f,
+                              artist_suggestion_visible(p)
+                                  ? "Edit Metadata (Tab: Accept | Enter: Save | Esc: Cancel)"
+                                  : "Edit Metadata (Tab: Field | Enter: Save | Esc: Cancel)",
                               th.text_secondary);
 
-        SDL_FRect title_box  = {modal.x + 18.0f, modal.y + 48.0f, modal.w - 36.0f, 34.0f};
-        SDL_FRect artist_box = {modal.x + 18.0f, modal.y + 98.0f, modal.w - 36.0f, 34.0f};
-
-        draw_rounded_rect(p->chooser_ren, &title_box, 6.0f, th.surface,
-                          (p->meta_edit_field == 0) ? th.knob : th.border, true, true);
-        draw_rounded_rect(p->chooser_ren, &artist_box, 6.0f, th.surface,
-                          (p->meta_edit_field == 1) ? th.knob : th.border, true, true);
-
-				int t_len = (int)strlen(p->meta_edit_title);
-        int a_len = (int)strlen(p->meta_edit_artist);
-        int cur = p->meta_edit_cursor;
-        if (cur < 0) cur = 0;
-
-        char t_disp[300], a_disp[300];
-        if (p->meta_edit_field == 0) {
-            if (cur > t_len) cur = t_len;
-            snprintf(t_disp, sizeof(t_disp), "Title:  %.*s|%s", cur, p->meta_edit_title, p->meta_edit_title + cur);
-            snprintf(a_disp, sizeof(a_disp), "Artist: %s", p->meta_edit_artist);
-        } else {
-            if (cur > a_len) cur = a_len;
-            snprintf(t_disp, sizeof(t_disp), "Title:  %s", p->meta_edit_title);
-            snprintf(a_disp, sizeof(a_disp), "Artist: %.*s|%s", cur, p->meta_edit_artist, p->meta_edit_artist + cur);
+        /* Ghost the missing letters; if the capitalisation differs, show the whole name */
+        char ghost[300];
+        bool has_ghost = artist_suggestion_visible(p);
+        if (has_ghost) {
+            size_t typed_len = strlen(p->meta_edit_artist);
+            if (strncmp(p->artist_suggestion, p->meta_edit_artist, typed_len) == 0) {
+                snprintf(ghost, sizeof(ghost), "%s", p->artist_suggestion + typed_len);
+            } else {
+                snprintf(ghost, sizeof(ghost), "  -> %s", p->artist_suggestion);
+            }
         }
 
-        SDL_Rect t_clip = {(int)title_box.x + 8, (int)title_box.y, (int)title_box.w - 16, (int)title_box.h};
-        SDL_SetRenderClipRect(p->chooser_ren, &t_clip);
-        draw_text_on_renderer(p->chooser_ren, p->font, title_box.x + 10.0f, title_box.y + 9.0f,
-                              t_disp, th.text_primary);
-        SDL_SetRenderClipRect(p->chooser_ren, NULL);
+        draw_edit_field(p, th, ml.title, "Title:    ", p->meta_edit_title, 0, NULL);
+        draw_edit_field(p, th, ml.artist, "Artist:   ", p->meta_edit_artist, 1,
+                        has_ghost ? ghost : NULL);
+        draw_edit_field(p, th, ml.language, "Language: ", p->meta_edit_lang, 2, NULL);
 
-        SDL_Rect a_clip = {(int)artist_box.x + 8, (int)artist_box.y, (int)artist_box.w - 16, (int)artist_box.h};
-        SDL_SetRenderClipRect(p->chooser_ren, &a_clip);
-        draw_text_on_renderer(p->chooser_ren, p->font, artist_box.x + 10.0f, artist_box.y + 9.0f,
-                              a_disp, th.text_primary);
-        SDL_SetRenderClipRect(p->chooser_ren, NULL);
+        SDL_FRect save_btn   = ml.save;
+        SDL_FRect cancel_btn = ml.cancel;
+        draw_rounded_rect(p->renderer, &save_btn, 6.0f, th.active_btn, th.border, true, true);
+        draw_rounded_rect(p->renderer, &cancel_btn, 6.0f, th.surface, th.border, true, true);
+        draw_text_on_renderer(p->renderer, p->font, save_btn.x + 24.0f, save_btn.y + 8.0f, "Save", th.text_primary);
+        draw_text_on_renderer(p->renderer, p->font, cancel_btn.x + 18.0f, cancel_btn.y + 8.0f, "Cancel", th.text_secondary);
 
-
-        SDL_FRect save_btn   = {modal.x + 18.0f, modal.y + 146.0f, 90.0f, 32.0f};
-        SDL_FRect cancel_btn = {save_btn.x + save_btn.w + 10.0f, modal.y + 146.0f, 96.0f, 32.0f};
-        draw_rounded_rect(p->chooser_ren, &save_btn, 6.0f, th.active_btn, th.border, true, true);
-        draw_rounded_rect(p->chooser_ren, &cancel_btn, 6.0f, th.surface, th.border, true, true);
-        draw_text_on_renderer(p->chooser_ren, p->font, save_btn.x + 24.0f, save_btn.y + 8.0f, "Save", th.text_primary);
-        draw_text_on_renderer(p->chooser_ren, p->font, cancel_btn.x + 18.0f, cancel_btn.y + 8.0f, "Cancel", th.text_secondary);
+        const char *note = p->meta_edit_error;
+        if (!note && p->meta_edit_field == 2) note = "ISO 639-2: eng, por, jpn";
+        if (note) {
+            draw_text_on_renderer(p->renderer, p->font, cancel_btn.x + cancel_btn.w + 16.0f,
+                                  cancel_btn.y + 8.0f, note,
+                                  p->meta_edit_error ? th.text_primary : th.text_secondary);
+        }
     }
 
     if (p->chooser_show_shortcuts) {
-        render_shortcuts_panel(p->chooser_ren, p->font, th, win_w, (float)CHOOSER_H - 4.0f,
+        render_shortcuts_panel(p->renderer, p->font, th, win_w, (float)CHOOSER_H - 4.0f,
                                CHOOSER_SHORTCUTS, CHOOSER_SHORTCUT_COUNT,
                                p->chooser_shortcut_hover_idx);
     }
 
     if (p->download_modal_open) {
-        float pop_w = 340.0f;
-        float pop_h = 84.0f;
-        float pop_x = dl_btn.x;
-        if (pop_x + pop_w > (float)win_w - CHOOSER_PAD) {
-            pop_x = (float)win_w - CHOOSER_PAD - pop_w;
-        }
-        if (pop_x < CHOOSER_PAD) {
-            pop_x = CHOOSER_PAD;
-        }
-        SDL_FRect pop = {pop_x, dl_btn.y + dl_btn.h + 4.0f, pop_w, pop_h};
-        draw_rounded_rect(p->chooser_ren, &pop, 8.0f, th.bg, th.knob, true, true);
+        SDL_FRect pop = get_download_pop_rect(win_w);
+        draw_rounded_rect(p->renderer, &pop, 8.0f, th.bg, th.knob, true, true);
 
-        draw_text_on_renderer(p->chooser_ren, p->font, pop.x + 12.0f, pop.y + 10.0f,
+        draw_text_on_renderer(p->renderer, p->font, pop.x + 12.0f, pop.y + 10.0f,
                               "Enter a URL to download: ", th.text_secondary);
 
         SDL_FRect url_box = {pop.x + 12.0f, pop.y + 34.0f, pop.w - 24.0f, 36.0f};
-        draw_rounded_rect(p->chooser_ren, &url_box, 6.0f, th.surface, th.knob, true, true);
+        draw_rounded_rect(p->renderer, &url_box, 6.0f, th.surface, th.knob, true, true);
 
         int u_len = (int)strlen(p->download_url);
         int cur = p->download_cursor;
@@ -1634,22 +2261,29 @@ static void render_music_chooser(Player *p) {
         snprintf(u_disp, sizeof(u_disp), "%.*s|%s", cur, p->download_url, p->download_url + cur);
 
         SDL_Rect u_clip = {(int)url_box.x + 8, (int)url_box.y, (int)url_box.w - 16, (int)url_box.h};
-        SDL_SetRenderClipRect(p->chooser_ren, &u_clip);
-        draw_text_on_renderer(p->chooser_ren, p->font, url_box.x + 10.0f, url_box.y + 10.0f,
+        SDL_SetRenderClipRect(p->renderer, &u_clip);
+        /* Scroll long URLs left so the cursor stays in view */
+        float scroll = 0.0f;
+        int before_w = 0, before_h = 0;
+        if (p->font && TTF_GetStringSize(p->font, u_disp, (size_t)cur + 1, &before_w, &before_h) &&
+            (float)before_w > url_box.w - 20.0f) {
+            scroll = (float)before_w - (url_box.w - 20.0f);
+        }
+        draw_text_on_renderer(p->renderer, p->font, url_box.x + 10.0f - scroll, url_box.y + 10.0f,
                               u_disp, th.text_primary);
-        SDL_SetRenderClipRect(p->chooser_ren, NULL);
+        SDL_SetRenderClipRect(p->renderer, NULL);
     }
 
-    SDL_RenderPresent(p->chooser_ren);
-	}
+    SDL_RenderPresent(p->renderer);
+}
 
 static void get_volume_buttons(int win_w, SDL_FRect out_btns[10]) {
-    SDL_FRect btn_music = get_music_folder_btn(win_w);
+    SDL_FRect btn_unify = get_unify_btn(win_w);
     float seg_w = 18.0f;
     float seg_h = 14.0f;
     float total_w = 10.0f * seg_w;
-    float start_x = btn_music.x + btn_music.w - total_w;
-    float start_y = btn_music.y + btn_music.h + 8.0f;
+    float start_x = (float)win_w - 24.0f - total_w;
+    float start_y = btn_unify.y + (btn_unify.h - seg_h) * 0.5f;
 
     for (int i = 0; i < 10; i++) {
         out_btns[i].x = start_x + (float)i * seg_w;
@@ -1791,20 +2425,19 @@ static bool forward_file_to_running_instance(const char *path) {
     return (r >= 0);
 }
 
-static SDL_FRect get_music_folder_btn(int win_w) {
+static SDL_FRect get_unify_btn(int win_w) {
+    (void)win_w;
     float btn_w = 86.0f;
     float btn_h = 28.0f;
-    float x = (float)win_w - 24.0f - btn_w;
-    float y = 20.0f;
-    SDL_FRect r = {x, y, btn_w, btn_h};
+    SDL_FRect r = {24.0f, 74.0f, btn_w, btn_h};
     return r;
 }
 
-static SDL_FRect get_unify_btn(int win_w) {
-    SDL_FRect btn_music = get_music_folder_btn(win_w);
+static SDL_FRect get_music_folder_btn(int win_w) {
+    SDL_FRect btn_unify = get_unify_btn(win_w);
     float btn_w = 86.0f;
-    float btn_h = btn_music.h;
-    SDL_FRect r = {btn_music.x - btn_w - 8.0f, btn_music.y, btn_w, btn_h};
+    float btn_h = btn_unify.h;
+    SDL_FRect r = {btn_unify.x + btn_unify.w + 8.0f, btn_unify.y, btn_w, btn_h};
     return r;
 }
 
@@ -2092,7 +2725,17 @@ static void draw_rounded_rect(SDL_Renderer *renderer, const SDL_FRect *rect,
     }
 }
 
+static bool g_theme_cached = false;
+static ThemePalette g_cached_theme;
+
+static void invalidate_theme_cache(void) {
+    g_theme_cached = false;
+}
+
 static ThemePalette resolve_theme_palette(void) {
+    if (g_theme_cached) {
+        return g_cached_theme;
+    }
     SDL_SystemTheme sys_theme = SDL_GetSystemTheme();
     bool light = (sys_theme == SDL_SYSTEM_THEME_LIGHT);
 
@@ -2116,6 +2759,8 @@ static ThemePalette resolve_theme_palette(void) {
             .knob           = {24,  27,  32,  255},
             .active_btn     = {204, 210, 218, 255}
         };
+        g_cached_theme = p;
+        g_theme_cached = true;
         return p;
     }
 
@@ -2131,6 +2776,8 @@ static ThemePalette resolve_theme_palette(void) {
         .knob           = {245, 246, 248, 255}, /* white */
         .active_btn     = {62,  68,  78,  255}  /* elevated gray */
     };
+    g_cached_theme = p;
+    g_theme_cached = true;
     return p;
 }
 
@@ -2214,6 +2861,116 @@ static void rebuild_shuffle_order(Player *p, int keep_track_idx) {
     p->shuffle_pos = found_pos;
 }
 
+static void sync_shuffle_pos_to_track(Player *p) {
+    if (!p || !p->shuffle_enabled || !p->shuffle_order ||
+        p->shuffle_count != p->playlist.count || p->shuffle_count == 0 ||
+        p->track_idx < 0) {
+        return;
+    }
+    if (p->shuffle_pos >= 0 && p->shuffle_pos < (int)p->shuffle_count &&
+        p->shuffle_order[p->shuffle_pos] == p->track_idx) {
+        return;
+    }
+    for (size_t i = 0; i < p->shuffle_count; i++) {
+        if (p->shuffle_order[i] == p->track_idx) {
+            p->shuffle_pos = (int)i;
+            return;
+        }
+    }
+}
+
+static void pin_next_track_in_shuffle(Player *p, const char *next_path) {
+    if (!p || !p->shuffle_enabled || !next_path || !next_path[0] ||
+        p->playlist.count <= 1 || p->track_idx < 0) {
+        return;
+    }
+    int target_idx = -1;
+    for (size_t i = 0; i < p->playlist.count; i++) {
+        if (strcmp(p->playlist.items[i], next_path) == 0) {
+            target_idx = (int)i;
+            break;
+        }
+    }
+    if (target_idx < 0 || target_idx == p->track_idx) {
+        return;
+    }
+    if (!p->shuffle_order || p->shuffle_count != p->playlist.count) {
+        rebuild_shuffle_order(p, p->track_idx);
+    } else {
+        sync_shuffle_pos_to_track(p);
+    }
+    if (!p->shuffle_order || p->shuffle_count <= 1) {
+        return;
+    }
+    int count = (int)p->shuffle_count;
+    int pos = p->shuffle_pos < 0 ? 0 : p->shuffle_pos;
+    int next_slot = (pos + 1) % count;
+    int target_pos = -1;
+    for (int i = 0; i < count; i++) {
+        if (p->shuffle_order[i] == target_idx) {
+            target_pos = i;
+            break;
+        }
+    }
+    if (target_pos >= 0 && target_pos != next_slot && target_pos != pos) {
+        int tmp = p->shuffle_order[next_slot];
+        p->shuffle_order[next_slot] = p->shuffle_order[target_pos];
+        p->shuffle_order[target_pos] = tmp;
+        p->next_cached_path[0] = '\0';
+    }
+}
+
+static int get_next_track_idx(const Player *p) {
+    if (!p || p->playlist.count == 0) {
+        return -1;
+    }
+    if (p->shuffle_enabled && p->shuffle_order &&
+        p->shuffle_count == p->playlist.count && p->shuffle_count > 0) {
+        int count = (int)p->shuffle_count;
+        int pos = p->shuffle_pos < 0 ? 0 : p->shuffle_pos;
+        if (p->track_idx >= 0 && (pos >= count || p->shuffle_order[pos] != p->track_idx)) {
+            for (int i = 0; i < count; i++) {
+                if (p->shuffle_order[i] == p->track_idx) {
+                    pos = i;
+                    break;
+                }
+            }
+        }
+        return p->shuffle_order[(pos + 1) % count];
+    }
+    int count = (int)p->playlist.count;
+    return ((p->track_idx + 1) % count + count) % count;
+}
+
+static void ensure_next_track_cached(Player *p, const char **out_title, const char **out_artist) {
+    *out_title = "";
+    *out_artist = "";
+    if (!p || p->playlist.count <= 1 || p->track_idx < 0) {
+        return;
+    }
+    if (p->shuffle_enabled) {
+        if (!p->shuffle_order || p->shuffle_count != p->playlist.count) {
+            rebuild_shuffle_order(p, p->track_idx);
+        } else {
+            sync_shuffle_pos_to_track(p);
+        }
+    }
+    int next_idx = get_next_track_idx(p);
+    if (next_idx < 0 || next_idx >= (int)p->playlist.count) {
+        return;
+    }
+    const char *next_path = p->playlist.items[next_idx];
+    if (strcmp(p->next_cached_path, next_path) != 0) {
+        TrackMeta nm = fetch_track_meta(next_path);
+        snprintf(p->next_cached_path, sizeof(p->next_cached_path), "%s", next_path);
+        snprintf(p->next_cached_title, sizeof(p->next_cached_title), "%s",
+                 nm.title[0] ? nm.title : basename_ptr(next_path));
+        snprintf(p->next_cached_artist, sizeof(p->next_cached_artist), "%s", nm.artist);
+    }
+    *out_title = p->next_cached_title;
+    *out_artist = p->next_cached_artist;
+}
+
 static void step_track(Player *p, int delta) {
     if (p->playlist.count == 0) {
         return;
@@ -2250,8 +3007,12 @@ static void apply_window_height(Player *p) {
     int cur_w = 0;
     int cur_h = 0;
     int target_h = WIN_H;
-    if (p->show_nerd_info) target_h += (WIN_H_NERD - WIN_H);
-    if (p->show_shortcuts) target_h += 164;
+    if (p->chooser_open) {
+        target_h = CHOOSER_H + (p->chooser_show_shortcuts ? 172 : 0);
+    } else {
+        if (p->show_nerd_info) target_h += (WIN_H_NERD - WIN_H);
+        if (p->show_shortcuts) target_h += 164;
+    }
 
     SDL_SetWindowMinimumSize(p->window, WIN_W, target_h);
     SDL_SetWindowMaximumSize(p->window, WIN_W, target_h);
@@ -2473,6 +3234,7 @@ static void rescan_playlist(Player *p) {
     }
 		playlist_free(&p->playlist);
     p->playlist = fresh;
+    p->playlist_gen++;
     p->track_idx = next_idx;
 
     if (p->track_idx >= 0 && active_path != NULL &&
@@ -2552,8 +3314,8 @@ static TrackMeta fetch_track_meta(const char *path) {
         cmd,
         sizeof(cmd),
         "ffprobe -v error -show_entries "
-        "stream=codec_name,sample_rate,bit_rate:stream_tags=title,TITLE,artist,ARTIST:"
-        "format=format_name,duration,bit_rate:format_tags=title,TITLE,artist,ARTIST "
+        "stream=codec_name,sample_rate,bit_rate:stream_tags=title,TITLE,artist,ARTIST,language,LANGUAGE,purl,PURL,comment,COMMENT:"
+        "format=format_name,duration,bit_rate:format_tags=title,TITLE,artist,ARTIST,language,LANGUAGE,purl,PURL,comment,COMMENT "
         "-of default=noprint_wrappers=1 '%s' 2>/dev/null",
         escaped
     );
@@ -2613,6 +3375,16 @@ static TrackMeta fetch_track_meta(const char *path) {
         } else if (strncmp(line, "TAG:artist=", 11) == 0 || strncmp(line, "TAG:ARTIST=", 11) == 0) {
             if (meta.artist[0] == '\0' && line[11] != '\0') {
                 snprintf(meta.artist, sizeof(meta.artist), "%.255s", line + 11);
+            }
+        } else if (strncasecmp(line, "TAG:language=", 13) == 0) {
+            if (meta.language[0] == '\0') {
+                normalize_language_tag(line + 13, meta.language);
+            }
+        } else if (strncasecmp(line, "TAG:purl=", 9) == 0) {
+            url_key(line + 9, meta.source_key, sizeof(meta.source_key));
+        } else if (strncasecmp(line, "TAG:comment=", 12) == 0) {
+            if (meta.source_key[0] == '\0') {
+                url_key(line + 12, meta.source_key, sizeof(meta.source_key));
             }
         }
     }
@@ -2771,6 +3543,7 @@ static void start_track_at(Player *p, int idx, double start_sec) {
 
     bool same_track = (idx == p->track_idx && p->meta.valid);
     p->track_idx = idx;
+    sync_shuffle_pos_to_track(p);
     if (!same_track) {
         p->meta = fetch_track_meta(p->playlist.items[p->track_idx]);
         record_track_listened(p->playlist.items[p->track_idx]);
@@ -2910,6 +3683,18 @@ static int mpris_get_metadata(sd_bus *bus, const char *path, const char *interfa
     if (r < 0) return r;
 
     r = sd_bus_message_append(reply, "{sv}", "xesam:artist", "as", 1, artist);
+    if (r < 0) return r;
+
+    const char *next_title = "";
+    const char *next_artist = "";
+    if (!is_stopped) {
+        ensure_next_track_cached(p, &next_title, &next_artist);
+    }
+
+    r = sd_bus_message_append(reply, "{sv}", "audioplayer:nextTitle", "s", next_title);
+    if (r < 0) return r;
+
+    r = sd_bus_message_append(reply, "{sv}", "audioplayer:nextArtist", "s", next_artist);
     if (r < 0) return r;
 
     return sd_bus_message_close_container(reply);
@@ -3123,15 +3908,22 @@ static void headless_write_state(Player *p) {
         raw_title = p->meta.title[0] ? p->meta.title : basename_ptr(raw_path);
         raw_artist = p->meta.artist[0] ? p->meta.artist : "";
     }
-    char title_esc[512], artist_esc[512], path_esc[1024];
+    const char *raw_next_title = "";
+    const char *raw_next_artist = "";
+    ensure_next_track_cached(p, &raw_next_title, &raw_next_artist);
+    const char *raw_next_path = (p->next_cached_path[0] && raw_next_title[0]) ? p->next_cached_path : "";
+    char title_esc[512], artist_esc[512], next_title_esc[512], next_artist_esc[512], next_path_esc[1024], path_esc[1024];
     json_escape_str(raw_title, title_esc, sizeof(title_esc));
     json_escape_str(raw_artist, artist_esc, sizeof(artist_esc));
+    json_escape_str(raw_next_title, next_title_esc, sizeof(next_title_esc));
+    json_escape_str(raw_next_artist, next_artist_esc, sizeof(next_artist_esc));
+    json_escape_str(raw_next_path, next_path_esc, sizeof(next_path_esc));
     json_escape_str(raw_path, path_esc, sizeof(path_esc));
     bool pcm_ready = (p->stream && SDL_GetAudioStreamQueued(p->stream) > 0);
-    static char last_json[2560];
+    static char last_json[4608];
     char json[sizeof(last_json)];
-    snprintf(json, sizeof(json), "{\"status\":\"%s\",\"title\":\"%s\",\"artist\":\"%s\",\"path\":\"%s\",\"posSec\":%.3f,\"lenSec\":%.3f,\"shuffle\":%s,\"volume\":%.2f,\"pid\":%d,\"pcmReady\":%s}\n",
-            status, title_esc, artist_esc, path_esc,
+    snprintf(json, sizeof(json), "{\"status\":\"%s\",\"title\":\"%s\",\"artist\":\"%s\",\"nextTitle\":\"%s\",\"nextArtist\":\"%s\",\"nextPath\":\"%s\",\"path\":\"%s\",\"posSec\":%.3f,\"lenSec\":%.3f,\"shuffle\":%s,\"volume\":%.2f,\"pid\":%d,\"pcmReady\":%s}\n",
+            status, title_esc, artist_esc, next_title_esc, next_artist_esc, next_path_esc, path_esc,
             p->current_pos_sec, p->meta.duration_sec,
             p->shuffle_enabled ? "true" : "false",
             (double)p->volume / 100.0,
@@ -3247,6 +4039,11 @@ static void headless_ipc_poll(Player *p, int fifo_fd) {
             if (p->track_idx >= 0) start_track_at(p, p->track_idx, atof(line + 9));
         } else if (strncmp(line, "seek ", 5) == 0) seek_relative(p, atof(line + 5));
         else if (strcmp(line, "toggle_shuffle") == 0) toggle_shuffle(p);
+        else if (strncmp(line, "set_shuffle ", 12) == 0) {
+            bool want = (atoi(line + 12) != 0);
+            if (p->shuffle_enabled != want) toggle_shuffle(p);
+        }
+        else if (strncmp(line, "set_next ", 9) == 0) pin_next_track_in_shuffle(p, line + 9);
         else if (strncmp(line, "set_volume ", 11) == 0) {
             double v = atof(line + 11);
             int iv = (v <= 1.001) ? (int)(v * 100.0 + 0.5) : (int)(v + 0.5);
@@ -3417,14 +4214,14 @@ static bool point_over_interactive(const Player *p, float x, float y) {
         line_w = 40.0f;
     }
 
-    SDL_FRect seek_zone = {line_x, 78.0f, line_w, 16.0f};
-    SDL_FRect btn_prev  = {24.0f,  108.0f, 68.0f, 40.0f};
-    SDL_FRect btn_rew10 = {100.0f, 108.0f, 68.0f, 40.0f};
-    SDL_FRect btn_play  = {176.0f, 108.0f, 84.0f, 40.0f};
-    SDL_FRect btn_fwd10 = {268.0f, 108.0f, 68.0f, 40.0f};
-    SDL_FRect btn_next  = {344.0f, 108.0f, 68.0f, 40.0f};
-    SDL_FRect btn_shf   = {420.0f, 108.0f, 92.0f, 40.0f};
-    SDL_FRect btn_nerd  = {520.0f, 108.0f, 96.0f, 40.0f};
+    SDL_FRect seek_zone = {line_x, 370.0f, line_w, 16.0f};
+    SDL_FRect btn_prev  = {24.0f,  310.0f, 72.0f, 40.0f};
+    SDL_FRect btn_rew10 = {104.0f, 310.0f, 72.0f, 40.0f};
+    SDL_FRect btn_play  = {184.0f, 310.0f, 96.0f, 40.0f};
+    SDL_FRect btn_fwd10 = {288.0f, 310.0f, 72.0f, 40.0f};
+    SDL_FRect btn_next  = {368.0f, 310.0f, 72.0f, 40.0f};
+    SDL_FRect btn_shf   = {448.0f, 310.0f, 100.0f, 40.0f};
+    SDL_FRect btn_nerd  = {556.0f, 310.0f, 100.0f, 40.0f};
     SDL_FRect btn_music = get_music_folder_btn(win_w);
 
     SDL_FRect vol_btns[10];
@@ -3450,9 +4247,8 @@ static bool point_over_interactive(const Player *p, float x, float y) {
            point_in_rect(x, y, &btn_music);
 }
 
-static void update_hover_cursor(Player *p, float x, float y) {
-    bool over = point_over_interactive(p, x, y);
-    if (over == p->using_hand_cursor) {
+static void set_hand_cursor(Player *p, bool over) {
+    if (!p || over == p->using_hand_cursor) {
         return;
     }
     p->using_hand_cursor = over;
@@ -3461,6 +4257,10 @@ static void update_hover_cursor(Player *p, float x, float y) {
     } else if (!over && p->cursor_default) {
         SDL_SetCursor(p->cursor_default);
     }
+}
+
+static void update_hover_cursor(Player *p, float x, float y) {
+    set_hand_cursor(p, point_over_interactive(p, x, y));
 }
 
 static bool headless_fifo_ready(void) {
@@ -3535,8 +4335,31 @@ static void toggle_session_bound_unify(Player *p) {
             if (idx < 0 && playlist_add_path(&p->playlist, st.path) && p->playlist.count > 0) {
                 idx = (int)p->playlist.count - 1;
             }
+            p->shuffle_enabled = st.shuffle;
             if (idx >= 0) {
                 start_track_at(p, idx, st.posSec);
+                if (p->shuffle_enabled && st.nextPath[0]) {
+                    pin_next_track_in_shuffle(p, st.nextPath);
+                } else if (p->shuffle_enabled && st.nextTitle[0]) {
+                    const char *matched_path = NULL;
+                    for (size_t i = 0; i < p->lib_count; i++) {
+                        const char *lt = p->lib_items[i].title[0] ? p->lib_items[i].title : basename_ptr(p->lib_items[i].path);
+                        if (strcmp(lt, st.nextTitle) == 0 &&
+                            (!st.nextArtist[0] || strcmp(p->lib_items[i].artist, st.nextArtist) == 0)) {
+                            matched_path = p->lib_items[i].path;
+                            break;
+                        }
+                    }
+                    if (matched_path) {
+                        pin_next_track_in_shuffle(p, matched_path);
+                    } else if (!p->shuffle_order || p->shuffle_count != p->playlist.count) {
+                        rebuild_shuffle_order(p, idx);
+                    }
+                } else if (p->shuffle_enabled) {
+                    if (!p->shuffle_order || p->shuffle_count != p->playlist.count) {
+                        rebuild_shuffle_order(p, idx);
+                    }
+                }
                 if (strcmp(st.status, "Playing") == 0) {
                     p->paused = false;
                     if (p->audio_dev) SDL_ResumeAudioDevice(p->audio_dev);
@@ -3545,7 +4368,7 @@ static void toggle_session_bound_unify(Player *p) {
                     if (p->audio_dev) SDL_PauseAudioDevice(p->audio_dev);
                 }
             }
-            p->shuffle_enabled = st.shuffle;
+            p->next_cached_path[0] = '\0';
             p->volume = (int)(st.volume * 100.0 + 0.5);
         }
         p->bound_mode = false;
@@ -3582,8 +4405,17 @@ static void session_tick(Player *p, bool *running) {
                 *running = false;
                 return;
             }
+            headless_send_cmd("set_shuffle %d", p->shuffle_enabled ? 1 : 0);
             if (p->playlist.count > 0 && p->track_idx >= 0 && p->track_idx < (int)p->playlist.count) {
+                const char *nt = "", *na = "";
+                ensure_next_track_cached(p, &nt, &na);
+                const char *next_path = (p->next_cached_path[0] && nt[0]) ? p->next_cached_path : NULL;
+                snprintf(p->ipc_next_title, sizeof(p->ipc_next_title), "%s", nt);
+                snprintf(p->ipc_next_artist, sizeof(p->ipc_next_artist), "%s", na);
                 headless_send_cmd("play_file %.3f|%s", p->current_pos_sec, p->playlist.items[p->track_idx]);
+                if (p->shuffle_enabled && next_path) {
+                    headless_send_cmd("set_next %s", next_path);
+                }
                 if (!p->paused) {
                     headless_send_cmd("fade_in");
                 }
@@ -3640,8 +4472,9 @@ static void session_tick(Player *p, bool *running) {
         }
     }
 
-    /* Periodically write state.json in headless or sync UI in bound mode (~200 ms) */
-    if ((now_ns - g_handoff.last_state_sync_ns) >= 190000000ULL) {
+    /* Periodically write state.json in headless or sync UI in bound mode (~200 ms playing, ~1 s paused) */
+    uint64_t sync_interval_ns = (p->paused && g_handoff.handoff_phase == 0) ? 1000000000ULL : 190000000ULL;
+    if ((now_ns - g_handoff.last_state_sync_ns) >= sync_interval_ns) {
         g_handoff.last_state_sync_ns = now_ns;
         if (p->headless) {
             headless_write_state(p);
@@ -3668,14 +4501,14 @@ static void handle_click(Player *p, float x, float y) {
         line_w = 40.0f;
     }
 
-    SDL_FRect seek_zone = {line_x, 78.0f, line_w, 16.0f};
-    SDL_FRect btn_prev  = {24.0f,  108.0f, 68.0f, 40.0f};
-    SDL_FRect btn_rew10 = {100.0f, 108.0f, 68.0f, 40.0f};
-    SDL_FRect btn_play  = {176.0f, 108.0f, 84.0f, 40.0f};
-    SDL_FRect btn_fwd10 = {268.0f, 108.0f, 68.0f, 40.0f};
-    SDL_FRect btn_next  = {344.0f, 108.0f, 68.0f, 40.0f};
-    SDL_FRect btn_shf   = {420.0f, 108.0f, 92.0f, 40.0f};
-    SDL_FRect btn_nerd  = {520.0f, 108.0f, 96.0f, 40.0f};
+    SDL_FRect seek_zone = {line_x, 370.0f, line_w, 16.0f};
+    SDL_FRect btn_prev  = {24.0f,  310.0f, 72.0f, 40.0f};
+    SDL_FRect btn_rew10 = {104.0f, 310.0f, 72.0f, 40.0f};
+    SDL_FRect btn_play  = {184.0f, 310.0f, 96.0f, 40.0f};
+    SDL_FRect btn_fwd10 = {288.0f, 310.0f, 72.0f, 40.0f};
+    SDL_FRect btn_next  = {368.0f, 310.0f, 72.0f, 40.0f};
+    SDL_FRect btn_shf   = {448.0f, 310.0f, 100.0f, 40.0f};
+    SDL_FRect btn_nerd  = {556.0f, 310.0f, 100.0f, 40.0f};
 		SDL_FRect btn_music = get_music_folder_btn(win_w);
 
     SDL_FRect vol_btns[10];
@@ -3694,7 +4527,11 @@ static void handle_click(Player *p, float x, float y) {
         toggle_session_bound_unify(p);
         return;
     } else if (point_in_rect(x, y, &btn_music)) {
-        open_music_chooser(p);
+        if (p->chooser_open) {
+            close_music_chooser(p);
+        } else {
+            open_music_chooser(p);
+        }
         return;
     } else if (p->bound_mode) {
         if (point_in_rect(x, y, &seek_zone) && p->meta.duration_sec > 0.0) {
@@ -3766,6 +4603,13 @@ static void handle_click(Player *p, float x, float y) {
 }
 
 static void render_ui(Player *p) {
+    if (!p || !p->window || !p->renderer) {
+        return;
+    }
+    if (p->chooser_open) {
+        render_music_chooser(p);
+        return;
+    }
     int win_w = WIN_W;
     SDL_GetWindowSize(p->window, &win_w, NULL);
 
@@ -3774,19 +4618,58 @@ static void render_ui(Player *p) {
     SDL_SetRenderDrawColor(p->renderer, th.bg.r, th.bg.g, th.bg.b, th.bg.a);
     SDL_RenderClear(p->renderer);
 
-    /* 1. Track Title (top) and Artist (below) */
-		if (p->playlist.count > 0 && p->track_idx >= 0 && p->track_idx < (int)p->playlist.count) {
+    /* 1. Track Title (top) and Artist (below), plus centered arrow and Next-track on the right */
+    const char *next_title = "";
+    const char *next_artist = "";
+    if (p->bound_mode && p->ipc_next_title[0]) {
+        next_title = p->ipc_next_title;
+        next_artist = p->ipc_next_artist;
+    } else if (p->playlist.count > 1 && p->track_idx >= 0) {
+        ensure_next_track_cached(p, &next_title, &next_artist);
+    }
+    bool show_next = (next_title[0] != '\0');
+
+    float right_limit = (float)win_w - 24.0f;
+    float center_x = (float)win_w * 0.5f;
+    float arrow_w = text_width(p->font, "\xe2\x86\x92", 3);
+    if (arrow_w <= 0.0f) arrow_w = 12.0f;
+    float arrow_x = center_x - arrow_w * 0.5f;
+    float next_text_x = center_x + 24.0f;
+
+    if (p->playlist.count > 0 && p->track_idx >= 0 && p->track_idx < (int)p->playlist.count) {
         const char *path = p->playlist.items[p->track_idx];
         const char *fallback_name = basename_ptr(path);
         const char *title = p->meta.title[0] ? p->meta.title : fallback_name;
 
-        draw_ui_text(p, 24.0f, 20.0f, title, th.text_primary);
+        float left_max_end = show_next ? (center_x - 24.0f) : right_limit;
+        int left_clip_w = (int)(left_max_end - 24.0f);
 
-        if (p->meta.artist[0]) {
-            draw_ui_text(p, 24.0f, 40.0f, p->meta.artist, th.text_secondary);
+        if (left_clip_w > 16) {
+            SDL_Rect left_clip = {24, 16, left_clip_w, 48};
+            SDL_SetRenderClipRect(p->renderer, &left_clip);
+            draw_ui_text(p, 24.0f, 20.0f, title, th.text_primary);
+            if (p->meta.artist[0]) {
+                draw_ui_text(p, 24.0f, 40.0f, p->meta.artist, th.text_secondary);
+            }
+            SDL_SetRenderClipRect(p->renderer, NULL);
         }
     } else {
         draw_ui_text(p, 24.0f, 20.0f, "No audio files found", th.text_primary);
+    }
+
+    if (show_next) {
+        int next_clip_w = (int)(right_limit - next_text_x);
+        if (next_clip_w > 24) {
+            draw_ui_text(p, arrow_x, 29.0f, "\xe2\x86\x92", th.text_secondary);
+
+            SDL_Rect next_clip = {(int)next_text_x, 16, next_clip_w, 48};
+            SDL_SetRenderClipRect(p->renderer, &next_clip);
+            draw_ui_text(p, next_text_x, 20.0f, next_title, th.text_primary);
+            if (next_artist[0]) {
+                draw_ui_text(p, next_text_x, 40.0f, next_artist, th.text_secondary);
+            }
+            SDL_SetRenderClipRect(p->renderer, NULL);
+        }
     }
 
     /* 2. Timeline */
@@ -3817,7 +4700,7 @@ static void render_ui(Player *p) {
         dur_h = 8.0f;
     }
 
-    float line_y = 86.0f;
+    float line_y = 378.0f;
     float cur_x = 24.0f;
     float dur_x = (float)win_w - 24.0f - dur_w;
 
@@ -3852,13 +4735,13 @@ static void render_ui(Player *p) {
     SDL_RenderFillRect(p->renderer, &handle);
 
 		/* 3. Control buttons: [<<] [<] [:: / |>] [>] [>>] [Shf] [Nerd] */
-    SDL_FRect btn_prev  = {24.0f,  108.0f, 68.0f, 40.0f};
-    SDL_FRect btn_rew10 = {100.0f, 108.0f, 68.0f, 40.0f};
-    SDL_FRect btn_play  = {176.0f, 108.0f, 84.0f, 40.0f};
-    SDL_FRect btn_fwd10 = {268.0f, 108.0f, 68.0f, 40.0f};
-    SDL_FRect btn_next  = {344.0f, 108.0f, 68.0f, 40.0f};
-    SDL_FRect btn_shf   = {420.0f, 108.0f, 92.0f, 40.0f};
-    SDL_FRect btn_nerd  = {520.0f, 108.0f, 96.0f, 40.0f};
+    SDL_FRect btn_prev  = {24.0f,  310.0f, 72.0f, 40.0f};
+    SDL_FRect btn_rew10 = {104.0f, 310.0f, 72.0f, 40.0f};
+    SDL_FRect btn_play  = {184.0f, 310.0f, 96.0f, 40.0f};
+    SDL_FRect btn_fwd10 = {288.0f, 310.0f, 72.0f, 40.0f};
+    SDL_FRect btn_next  = {368.0f, 310.0f, 72.0f, 40.0f};
+    SDL_FRect btn_shf   = {448.0f, 310.0f, 100.0f, 40.0f};
+    SDL_FRect btn_nerd  = {556.0f, 310.0f, 100.0f, 40.0f};
 
     SDL_FRect buttons[7] = {btn_prev, btn_rew10, btn_play, btn_fwd10, btn_next, btn_shf, btn_nerd};
     const char *labels[7] = {
@@ -3897,7 +4780,7 @@ static void render_ui(Player *p) {
 
     /* 4. Optional Nerd Info Panel */
     if (p->show_nerd_info) {
-        SDL_FRect panel = {24.0f, 158.0f, (float)win_w - 48.0f, 146.0f};
+        SDL_FRect panel = {24.0f, (float)WIN_H - 6.0f, (float)win_w - 48.0f, 146.0f};
         SDL_SetRenderDrawColor(p->renderer, th.surface.r, th.surface.g, th.surface.b, th.surface.a);
         SDL_RenderFillRect(p->renderer, &panel);
         SDL_SetRenderDrawColor(p->renderer, th.border.r, th.border.g, th.border.b, th.border.a);
@@ -3910,18 +4793,22 @@ static void render_ui(Player *p) {
             char line1[320];
             char line2[256];
             char line3[256];
+            char line4[64];
 
             snprintf(line1, sizeof(line1), "Encoding  : %s (%s)", p->meta.codec, p->meta.container);
             snprintf(line2, sizeof(line2), "Rate/Bit  : %s  |  %s", p->meta.sample_rate, p->meta.bitrate);
             snprintf(line3, sizeof(line3), "File Size : %s", size_str);
+            snprintf(line4, sizeof(line4), "Language  : %s",
+                     p->meta.language[0] ? p->meta.language : "Unknown");
 
             SDL_SetRenderDrawColor(p->renderer, th.text_primary.r, th.text_primary.g, th.text_primary.b, th.text_primary.a);
-            SDL_RenderDebugText(p->renderer, 36.0f, 172.0f, line1);
-            SDL_RenderDebugText(p->renderer, 36.0f, 200.0f, line2);
-            SDL_RenderDebugText(p->renderer, 36.0f, 228.0f, line3);
+            SDL_RenderDebugText(p->renderer, 36.0f, (float)WIN_H + 8.0f, line1);
+            SDL_RenderDebugText(p->renderer, 36.0f, (float)WIN_H + 36.0f, line2);
+            SDL_RenderDebugText(p->renderer, 36.0f, (float)WIN_H + 64.0f, line3);
+            SDL_RenderDebugText(p->renderer, 36.0f, (float)WIN_H + 92.0f, line4);
         } else {
             SDL_SetRenderDrawColor(p->renderer, th.text_secondary.r, th.text_secondary.g, th.text_secondary.b, th.text_secondary.a);
-            SDL_RenderDebugText(p->renderer, 36.0f, 172.0f, "No track metadata available.");
+            SDL_RenderDebugText(p->renderer, 36.0f, (float)WIN_H + 8.0f, "No track metadata available.");
         }
     }
 
@@ -3945,7 +4832,7 @@ static void render_ui(Player *p) {
 		draw_ui_text(p, btn_unify.x + (btn_unify.w - uw) * 0.5f, btn_unify.y + (btn_unify.h - uh) * 0.5f, u_label, th.text_primary);
 
 		SDL_FRect btn_music = get_music_folder_btn(win_w);
-		draw_rounded_rect(p->renderer, &btn_music, 6.0f, th.surface, th.border, true, true);
+		draw_rounded_rect(p->renderer, &btn_music, 6.0f, p->chooser_open ? th.active_btn : th.surface, th.border, true, true);
 
 		const char *m_label = "Music";
 		float mw = 0.0f, mh = 0.0f;
@@ -4187,6 +5074,7 @@ int main(int argc, char **argv) {
     int headless_fifo_fd = -1;
 
     if (p.headless) {
+        install_headless_signal_handlers();
         headless_fifo_fd = headless_ipc_init(&p);
         if (headless_fifo_fd == -2) {
             if (p.stream) SDL_DestroyAudioStream(p.stream);
@@ -4345,10 +5233,14 @@ int main(int argc, char **argv) {
     int last_drawn_sec = -1;
     uint64_t paused_since_ms = 0;
     while (running) {
+        if (g_signal_quit) {
+            running = false;
+            break;
+        }
         bool transitioning = g_handoff.ramp_active || g_handoff.handoff_phase != 0;
         int wait_ms = transitioning ? 20
                     : !p.paused ? 200
-                    : (p.headless && p.download_pid <= 0) ? 1000 : 500;
+                    : (p.download_pid <= 0 && (p.headless || p.audio_dev == 0)) ? 1000 : 500;
         if (!p.headless && ui_dirty) {
             wait_ms = 0;
         }
@@ -4377,37 +5269,30 @@ int main(int argc, char **argv) {
             } else {
                 SDL_Delay((Uint32)wait_ms);
             }
+            if (g_signal_quit) {
+                running = false;
+                break;
+            }
         } else if (SDL_WaitEventTimeout(&ev, wait_ms)) {
             do {
-            ui_dirty = true;
-            if (p.chooser_win && ev.window.windowID == p.chooser_win_id) {
-                if (ev.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
-                    if (p.download_modal_open) {
-                        p.download_modal_open = false;
-                        SDL_StopTextInput(p.chooser_win);
-                    }
-                    if (p.meta_editor_open) {
-                        p.meta_editor_open = false;
-                        SDL_StopTextInput(p.chooser_win);
-                    }
-                    close_music_chooser(&p);
-                    continue;
-                }
-
+            if (ev.type == SDL_EVENT_TEXT_INPUT ||
+                ev.type == SDL_EVENT_KEY_DOWN ||
+                ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
+                ev.type == SDL_EVENT_MOUSE_WHEEL ||
+                ev.type == SDL_EVENT_WINDOW_EXPOSED ||
+                ev.type == SDL_EVENT_WINDOW_RESIZED ||
+                ev.type == SDL_EVENT_DROP_FILE) {
+                ui_dirty = true;
+            }
+            if (p.chooser_open &&
+                ev.type != SDL_EVENT_WINDOW_CLOSE_REQUESTED &&
+                ev.type != SDL_EVENT_QUIT &&
+                ev.type != SDL_EVENT_DROP_FILE &&
+                ev.type != SDL_EVENT_SYSTEM_THEME_CHANGED) {
                 if (p.download_modal_open) {
                     int win_w = CHOOSER_W;
-                    SDL_GetWindowSize(p.chooser_win, &win_w, NULL);
-                    SDL_FRect dl_btn = get_chooser_download_btn_rect(win_w);
-                    float pop_w = 340.0f;
-                    float pop_h = 84.0f;
-                    float pop_x = dl_btn.x;
-                    if (pop_x + pop_w > (float)win_w - CHOOSER_PAD) {
-                        pop_x = (float)win_w - CHOOSER_PAD - pop_w;
-                    }
-                    if (pop_x < CHOOSER_PAD) {
-                        pop_x = CHOOSER_PAD;
-                    }
-                    SDL_FRect pop = {pop_x, dl_btn.y + dl_btn.h + 4.0f, pop_w, pop_h};
+                    SDL_GetWindowSize(p.window, &win_w, NULL);
+                    SDL_FRect pop = get_download_pop_rect(win_w);
 
                     if (ev.type == SDL_EVENT_TEXT_INPUT) {
                         size_t cur_len = strlen(p.download_url);
@@ -4426,13 +5311,12 @@ int main(int argc, char **argv) {
                         if (p.download_cursor < 0) p.download_cursor = 0;
                         if (p.download_cursor > len) p.download_cursor = len;
 
-
-												if (ev.key.key == SDLK_RSHIFT) {
+                        if (ev.key.key == SDLK_RSHIFT) {
                             p.chooser_focus_visible = !p.chooser_focus_visible;
                             if (p.chooser_focus_visible) {
                                 p.lib_selected_idx = -4;
                             }
-                            break;
+                            continue;
                         }
 
                         if ((ev.key.mod & SDL_KMOD_CTRL) && ev.key.key == SDLK_V) {
@@ -4476,15 +5360,22 @@ int main(int argc, char **argv) {
                         } else if (ev.key.key == SDLK_RETURN || ev.key.key == SDLK_KP_ENTER) {
                             start_background_download(&p, p.download_url);
                             p.download_modal_open = false;
-                            SDL_StopTextInput(p.chooser_win);
-                        } else if (ev.key.key == SDLK_ESCAPE) {
+                            SDL_StopTextInput(p.window);
+                        } else if (ev.key.key == SDLK_ESCAPE ||
+                                   ((ev.key.mod & SDL_KMOD_CTRL) && ev.key.key == SDLK_D)) {
                             p.download_modal_open = false;
-                            SDL_StopTextInput(p.chooser_win);
+                            SDL_StopTextInput(p.window);
                         }
+                    } else if (ev.type == SDL_EVENT_MOUSE_MOTION) {
+                        SDL_FRect url_box = {pop.x + 12.0f, pop.y + 34.0f, pop.w - 24.0f, 36.0f};
+                        set_hand_cursor(&p, point_in_rect(ev.motion.x, ev.motion.y, &url_box));
+                    } else if (ev.type == SDL_EVENT_WINDOW_MOUSE_LEAVE) {
+                        set_hand_cursor(&p, false);
                     } else if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN && ev.button.button == SDL_BUTTON_LEFT) {
                         if (!point_in_rect(ev.button.x, ev.button.y, &pop)) {
                             p.download_modal_open = false;
-                            SDL_StopTextInput(p.chooser_win);
+                            SDL_StopTextInput(p.window);
+                            set_hand_cursor(&p, false);
                         }
                     }
                     continue;
@@ -4492,15 +5383,16 @@ int main(int argc, char **argv) {
 
                 if (p.meta_editor_open) {
                     int win_w = CHOOSER_W;
-                    SDL_GetWindowSize(p.chooser_win, &win_w, NULL);
-                    SDL_FRect modal      = {70.0f, 105.0f, (float)win_w - 140.0f, 195.0f};
-                    SDL_FRect title_box  = {modal.x + 18.0f, modal.y + 48.0f, modal.w - 36.0f, 34.0f};
-                    SDL_FRect artist_box = {modal.x + 18.0f, modal.y + 98.0f, modal.w - 36.0f, 34.0f};
-                    SDL_FRect save_btn   = {modal.x + 18.0f, modal.y + 146.0f, 90.0f, 32.0f};
-                    SDL_FRect cancel_btn = {save_btn.x + save_btn.w + 10.0f, modal.y + 146.0f, 96.0f, 32.0f};
+                    SDL_GetWindowSize(p.window, &win_w, NULL);
+                    MetaEditorLayout ml = meta_editor_layout(win_w);
 
-                    if (ev.type == SDL_EVENT_TEXT_INPUT) {
-                        char *dst = (p.meta_edit_field == 0) ? p.meta_edit_title : p.meta_edit_artist;
+                    if (ev.type == SDL_EVENT_TEXT_INPUT || ev.type == SDL_EVENT_KEY_DOWN) {
+                        p.meta_edit_error = NULL;
+                    }
+                    if (ev.type == SDL_EVENT_TEXT_INPUT && p.meta_edit_field == 2) {
+                        meta_editor_type_language(&p, ev.text.text);
+                    } else if (ev.type == SDL_EVENT_TEXT_INPUT) {
+                        char *dst = meta_edit_buffer(&p);
                         size_t cap = sizeof(p.meta_edit_title);
                         size_t cur_len = strlen(dst);
                         size_t add_len = strlen(ev.text.text);
@@ -4514,15 +5406,31 @@ int main(int argc, char **argv) {
                             p.meta_edit_cursor += (int)add_len;
                         }
                     } else if (ev.type == SDL_EVENT_KEY_DOWN) {
-                        char *dst = (p.meta_edit_field == 0) ? p.meta_edit_title : p.meta_edit_artist;
+                        char *dst = meta_edit_buffer(&p);
                         int len = (int)strlen(dst);
                         if (p.meta_edit_cursor < 0) p.meta_edit_cursor = 0;
                         if (p.meta_edit_cursor > len) p.meta_edit_cursor = len;
 
-                        if (ev.key.key == SDLK_TAB || ev.key.key == SDLK_UP || ev.key.key == SDLK_DOWN) {
-                            p.meta_edit_field = 1 - p.meta_edit_field;
-                            char *next_dst = (p.meta_edit_field == 0) ? p.meta_edit_title : p.meta_edit_artist;
-                            p.meta_edit_cursor = (int)strlen(next_dst);
+                        bool ctrl = (ev.key.mod & SDL_KMOD_CTRL) != 0;
+
+                        if (ctrl && (ev.key.key == SDLK_LEFT || ev.key.key == SDLK_RIGHT)) {
+                            p.meta_edit_cursor = (ev.key.key == SDLK_LEFT)
+                                ? word_left(dst, p.meta_edit_cursor)
+                                : word_right(dst, p.meta_edit_cursor);
+                        } else if (ctrl && (ev.key.key == SDLK_BACKSPACE || ev.key.key == SDLK_DELETE)) {
+                            int from = p.meta_edit_cursor, to = p.meta_edit_cursor;
+                            if (ev.key.key == SDLK_BACKSPACE) from = word_left(dst, from);
+                            else to = word_right(dst, to);
+                            memmove(dst + from, dst + to, (size_t)(len - to + 1));
+                            p.meta_edit_cursor = from;
+                        } else if (artist_suggestion_visible(&p) && !(ev.key.mod & SDL_KMOD_SHIFT) &&
+                            (ev.key.key == SDLK_TAB || ev.key.key == SDLK_RIGHT)) {
+                            snprintf(p.meta_edit_artist, sizeof(p.meta_edit_artist), "%s", p.artist_suggestion);
+                            p.meta_edit_cursor = (int)strlen(p.meta_edit_artist);
+                        } else if (ev.key.key == SDLK_TAB || ev.key.key == SDLK_UP || ev.key.key == SDLK_DOWN) {
+                            bool back = ev.key.key == SDLK_UP ||
+                                        (ev.key.key == SDLK_TAB && (ev.key.mod & SDL_KMOD_SHIFT));
+                            meta_editor_focus(&p, (p.meta_edit_field + (back ? 2 : 1)) % 3);
                         } else if (ev.key.key == SDLK_LEFT) {
                             if (p.meta_edit_cursor > 0) {
                                 p.meta_edit_cursor--;
@@ -4561,50 +5469,170 @@ int main(int argc, char **argv) {
                                 memmove(dst + p.meta_edit_cursor, dst + next, (size_t)(len - next + 1));
                             }
                         } else if (ev.key.key == SDLK_RETURN || ev.key.key == SDLK_KP_ENTER) {
-                            if (save_track_metadata_ffmpeg(&p, p.meta_edit_item_idx, p.meta_edit_title, p.meta_edit_artist)) { save_meta_cache_from_library(&p); }
-                            p.meta_editor_open = false;
-                            SDL_StopTextInput(p.chooser_win);
+                            meta_editor_save(&p);
                         } else if (ev.key.key == SDLK_ESCAPE) {
-                            p.meta_editor_open = false;
-                            SDL_StopTextInput(p.chooser_win);
+                            meta_editor_close(&p);
                         }
+                    } else if (ev.type == SDL_EVENT_MOUSE_MOTION) {
+                        bool over = point_in_rect(ev.motion.x, ev.motion.y, &ml.title) ||
+                                    point_in_rect(ev.motion.x, ev.motion.y, &ml.artist) ||
+                                    point_in_rect(ev.motion.x, ev.motion.y, &ml.language) ||
+                                    point_in_rect(ev.motion.x, ev.motion.y, &ml.save) ||
+                                    point_in_rect(ev.motion.x, ev.motion.y, &ml.cancel);
+                        set_hand_cursor(&p, over);
+                    } else if (ev.type == SDL_EVENT_WINDOW_MOUSE_LEAVE) {
+                        set_hand_cursor(&p, false);
                     } else if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN && ev.button.button == SDL_BUTTON_LEFT) {
-                        if (point_in_rect(ev.button.x, ev.button.y, &title_box)) {
-                            p.meta_edit_field = 0;
-                            p.meta_edit_cursor = (int)strlen(p.meta_edit_title);
-                        } else if (point_in_rect(ev.button.x, ev.button.y, &artist_box)) {
-                            p.meta_edit_field = 1;
-                            p.meta_edit_cursor = (int)strlen(p.meta_edit_artist);
-                        } else if (point_in_rect(ev.button.x, ev.button.y, &save_btn)) {
-                            if (save_track_metadata_ffmpeg(&p, p.meta_edit_item_idx, p.meta_edit_title, p.meta_edit_artist)) { save_meta_cache_from_library(&p); }
-                            p.meta_editor_open = false;
-                            SDL_StopTextInput(p.chooser_win);
-                        } else if (point_in_rect(ev.button.x, ev.button.y, &cancel_btn) ||
-                                   !point_in_rect(ev.button.x, ev.button.y, &modal)) {
-                            p.meta_editor_open = false;
-                            SDL_StopTextInput(p.chooser_win);
+                        if (point_in_rect(ev.button.x, ev.button.y, &ml.title)) {
+                            meta_editor_focus(&p, 0);
+                        } else if (point_in_rect(ev.button.x, ev.button.y, &ml.artist)) {
+                            meta_editor_focus(&p, 1);
+                        } else if (point_in_rect(ev.button.x, ev.button.y, &ml.language)) {
+                            meta_editor_focus(&p, 2);
+                        } else if (point_in_rect(ev.button.x, ev.button.y, &ml.save)) {
+                            meta_editor_save(&p);
+                            set_hand_cursor(&p, false);
+                        } else if (point_in_rect(ev.button.x, ev.button.y, &ml.cancel) ||
+                                   !point_in_rect(ev.button.x, ev.button.y, &ml.modal)) {
+                            meta_editor_close(&p);
+                            set_hand_cursor(&p, false);
                         }
                     }
                     continue;
                 }
 
+                if (p.chooser_search_active) {
+                    if (ev.type == SDL_EVENT_TEXT_INPUT) {
+                        size_t cur_len = strlen(p.chooser_search_query);
+                        size_t add_len = strlen(ev.text.text);
+                        if (p.chooser_search_cursor < 0) p.chooser_search_cursor = 0;
+                        if ((size_t)p.chooser_search_cursor > cur_len) p.chooser_search_cursor = (int)cur_len;
+                        if (cur_len + add_len < sizeof(p.chooser_search_query)) {
+                            memmove(p.chooser_search_query + p.chooser_search_cursor + add_len,
+                                    p.chooser_search_query + p.chooser_search_cursor,
+                                    cur_len - (size_t)p.chooser_search_cursor + 1);
+                            memcpy(p.chooser_search_query + p.chooser_search_cursor, ev.text.text, add_len);
+                            p.chooser_search_cursor += (int)add_len;
+                            chooser_rebuild_filter(&p);
+                        }
+                        continue;
+                    } else if (ev.type == SDL_EVENT_KEY_DOWN) {
+                        int len = (int)strlen(p.chooser_search_query);
+                        if (p.chooser_search_cursor < 0) p.chooser_search_cursor = 0;
+                        if (p.chooser_search_cursor > len) p.chooser_search_cursor = len;
+                        if (ev.key.key == SDLK_LEFT) {
+                            if (p.chooser_search_cursor > 0) p.chooser_search_cursor--;
+                            continue;
+                        } else if (ev.key.key == SDLK_RIGHT) {
+                            if (p.chooser_search_cursor < len) p.chooser_search_cursor++;
+                            continue;
+                        } else if (ev.key.key == SDLK_HOME) {
+                            p.chooser_search_cursor = 0;
+                            continue;
+                        } else if (ev.key.key == SDLK_END) {
+                            p.chooser_search_cursor = len;
+                            continue;
+                        } else if (ev.key.key == SDLK_BACKSPACE) {
+                            if (p.chooser_search_cursor > 0) {
+                                memmove(p.chooser_search_query + p.chooser_search_cursor - 1,
+                                        p.chooser_search_query + p.chooser_search_cursor,
+                                        (size_t)(len - p.chooser_search_cursor + 1));
+                                p.chooser_search_cursor--;
+                                chooser_rebuild_filter(&p);
+                            }
+                            continue;
+                        } else if (ev.key.key == SDLK_DELETE) {
+                            if (p.chooser_search_cursor < len) {
+                                memmove(p.chooser_search_query + p.chooser_search_cursor,
+                                        p.chooser_search_query + p.chooser_search_cursor + 1,
+                                        (size_t)(len - p.chooser_search_cursor));
+                                chooser_rebuild_filter(&p);
+                            }
+                            continue;
+                        } else if (ev.key.key == SDLK_ESCAPE) {
+                            if (p.chooser_search_query[0] != '\0') {
+                                p.chooser_search_query[0] = '\0';
+                                p.chooser_search_cursor = 0;
+                                chooser_rebuild_filter(&p);
+                            }
+                            p.chooser_search_active = false;
+                            SDL_StopTextInput(p.window);
+                            continue;
+                        } else if (ev.key.key != SDLK_UP && ev.key.key != SDLK_DOWN &&
+                                   ev.key.key != SDLK_RETURN && ev.key.key != SDLK_KP_ENTER) {
+                            continue;
+                        }
+                    }
+                }
+
                 switch (ev.type) {
                     case SDL_EVENT_MOUSE_WHEEL: {
-                        if (p.lib_count > CHOOSER_VISIBLE_ROWS) {
-                            int max_offset = (int)p.lib_count - CHOOSER_VISIBLE_ROWS;
-                            p.lib_offset += (ev.wheel.y > 0) ? -1 : 1;
+                        static float chooser_wheel_acc = 0.0f;
+                        if (p.sort_menu_open || p.lib_filtered_count <= CHOOSER_VISIBLE_ROWS) {
+                            chooser_wheel_acc = 0.0f;
+                            break;
+                        }
+                        chooser_wheel_acc += ev.wheel.y;
+                        int notches = (int)chooser_wheel_acc;
+                        if (notches != 0) {
+                            chooser_wheel_acc -= (float)notches;
+                            int max_offset = (int)p.lib_filtered_count - CHOOSER_VISIBLE_ROWS;
+                            p.lib_offset -= notches;
                             if (p.lib_offset < 0) p.lib_offset = 0;
                             if (p.lib_offset > max_offset) p.lib_offset = max_offset;
+
+                            float mx = 0.0f, my = 0.0f;
+                            SDL_GetMouseState(&mx, &my);
+                            int win_w = CHOOSER_W;
+                            SDL_GetWindowSize(p.window, &win_w, NULL);
+                            if (mx >= CHOOSER_PAD && mx <= (float)win_w - CHOOSER_PAD &&
+                                my >= CHOOSER_LIST_TOP &&
+                                my < CHOOSER_LIST_TOP + CHOOSER_VISIBLE_ROWS * CHOOSER_ROW_H) {
+                                int slot = (int)((my - CHOOSER_LIST_TOP) / CHOOSER_ROW_H);
+                                int idx = p.lib_offset + slot;
+                                if (slot >= 0 && slot < CHOOSER_VISIBLE_ROWS &&
+                                    idx >= 0 && (size_t)idx < p.lib_filtered_count) {
+                                    p.chooser_focus_visible = false;
+                                    p.lib_selected_idx = idx;
+                                }
+                            }
+                            ui_dirty = true;
                         }
                         break;
                     }
 
+                    case SDL_EVENT_WINDOW_MOUSE_LEAVE: {
+                        if (p.sort_menu_hover != -1) {
+                            p.sort_menu_hover = -1;
+                            ui_dirty = true;
+                        }
+                        if (p.chooser_shortcut_hover_idx != -1) {
+                            p.chooser_shortcut_hover_idx = -1;
+                            ui_dirty = true;
+                        }
+                        set_hand_cursor(&p, false);
+                        break;
+                    }
+
+                    case SDL_EVENT_WINDOW_FOCUS_GAINED: {
+                        float mx = 0.0f, my = 0.0f;
+                        SDL_GetMouseState(&mx, &my);
+                        ev.motion.x = mx;
+                        ev.motion.y = my;
+                    }
+                    /* fall through */
                     case SDL_EVENT_MOUSE_MOTION: {
                         int win_w = CHOOSER_W;
-                        SDL_GetWindowSize(p.chooser_win, &win_w, NULL);
-                        SDL_FRect sort_btn = get_chooser_sort_btn_rect(win_w);
-                        SDL_FRect edit_btn = get_chooser_edit_toggle_rect(win_w);
-                        SDL_FRect dl_btn   = get_chooser_download_btn_rect(win_w);
+                        SDL_GetWindowSize(p.window, &win_w, NULL);
+                        SDL_FRect sort_btn   = get_chooser_sort_btn_rect(win_w);
+                        SDL_FRect edit_btn   = get_chooser_edit_toggle_rect(win_w);
+                        SDL_FRect dl_btn     = get_chooser_download_btn_rect(win_w);
+                        SDL_FRect search_box = get_chooser_search_box_rect(win_w);
+
+                        int prev_sort_hover = p.sort_menu_hover;
+                        int prev_selected = p.lib_selected_idx;
+                        int prev_sc_hover = p.chooser_shortcut_hover_idx;
+                        bool over_hand = false;
 
                         p.sort_menu_hover = -1;
                         if (p.sort_menu_open) {
@@ -4617,29 +5645,6 @@ int main(int argc, char **argv) {
                             }
                         }
 
-                        if (point_in_rect(ev.motion.x, ev.motion.y, &sort_btn) ||
-                            point_in_rect(ev.motion.x, ev.motion.y, &edit_btn) ||
-                            point_in_rect(ev.motion.x, ev.motion.y, &dl_btn) ||
-                            p.sort_menu_hover >= 0) {
-                            if (p.cursor_hand) {
-                                SDL_SetCursor(p.cursor_hand);
-                            }
-                            break;
-                        }
-
-                        if (!p.sort_menu_open && ev.motion.y >= CHOOSER_LIST_TOP &&
-                            ev.motion.y < CHOOSER_LIST_TOP + CHOOSER_VISIBLE_ROWS * CHOOSER_ROW_H) {
-                            int slot = (int)((ev.motion.y - CHOOSER_LIST_TOP) / CHOOSER_ROW_H);
-                            int idx = p.lib_offset + slot;
-                            if (slot >= 0 && slot < CHOOSER_VISIBLE_ROWS &&
-                                idx >= 0 && (size_t)idx < p.lib_count) {
-                                p.chooser_focus_visible = false;
-                                p.lib_selected_idx = idx;
-                                if (p.cursor_hand) SDL_SetCursor(p.cursor_hand);
-                                break;
-                            }
-                        }
-
                         p.chooser_shortcut_hover_idx = -1;
                         if (p.chooser_show_shortcuts) {
                             SDL_FRect sc_rects[16];
@@ -4647,28 +5652,64 @@ int main(int argc, char **argv) {
                             for (int i = 0; i < CHOOSER_SHORTCUT_COUNT; i++) {
                                 if (point_in_rect(ev.motion.x, ev.motion.y, &sc_rects[i])) {
                                     p.chooser_shortcut_hover_idx = i;
-                                    if (p.cursor_hand) SDL_SetCursor(p.cursor_hand);
+                                    over_hand = true;
                                     break;
                                 }
                             }
-                            if (p.chooser_shortcut_hover_idx >= 0) break;
                         }
 
-                        if (p.cursor_default) {
-                            SDL_SetCursor(p.cursor_default);
+                        if (point_in_rect(ev.motion.x, ev.motion.y, &search_box) ||
+                            point_in_rect(ev.motion.x, ev.motion.y, &sort_btn) ||
+                            point_in_rect(ev.motion.x, ev.motion.y, &edit_btn) ||
+                            point_in_rect(ev.motion.x, ev.motion.y, &dl_btn) ||
+                            p.sort_menu_hover >= 0) {
+                            over_hand = true;
+                        } else if (!p.sort_menu_open &&
+                                   ev.motion.x >= CHOOSER_PAD &&
+                                   ev.motion.x <= (float)win_w - CHOOSER_PAD &&
+                                   ev.motion.y >= CHOOSER_LIST_TOP &&
+                                   ev.motion.y < CHOOSER_LIST_TOP + CHOOSER_VISIBLE_ROWS * CHOOSER_ROW_H) {
+                            int slot = (int)((ev.motion.y - CHOOSER_LIST_TOP) / CHOOSER_ROW_H);
+                            int idx = p.lib_offset + slot;
+                            if (slot >= 0 && slot < CHOOSER_VISIBLE_ROWS &&
+                                idx >= 0 && (size_t)idx < p.lib_filtered_count) {
+                                p.chooser_focus_visible = false;
+                                p.lib_selected_idx = idx;
+                                over_hand = true;
+                            }
                         }
+
+                        if (p.sort_menu_hover != prev_sort_hover ||
+                            p.lib_selected_idx != prev_selected ||
+                            p.chooser_shortcut_hover_idx != prev_sc_hover) {
+                            ui_dirty = true;
+                        }
+                        set_hand_cursor(&p, over_hand);
                         break;
                     }
 
-                    case SDL_EVENT_MOUSE_BUTTON_DOWN: {
-                        if (ev.button.button != SDL_BUTTON_LEFT) {
+                    case SDL_EVENT_MOUSE_BUTTON_DOWN:
+                    if (ev.button.button == SDL_BUTTON_LEFT) {
+                        int win_w = CHOOSER_W;
+                        SDL_GetWindowSize(p.window, &win_w, NULL);
+                        SDL_FRect sort_btn   = get_chooser_sort_btn_rect(win_w);
+                        SDL_FRect edit_btn   = get_chooser_edit_toggle_rect(win_w);
+                        SDL_FRect dl_btn     = get_chooser_download_btn_rect(win_w);
+                        SDL_FRect search_box = get_chooser_search_box_rect(win_w);
+
+                        if (point_in_rect(ev.button.x, ev.button.y, &search_box)) {
+                            p.chooser_search_active = true;
+                            p.chooser_search_cursor = (int)strlen(p.chooser_search_query);
+                            p.sort_menu_open = false;
+                            p.sort_menu_hover = -1;
+                            p.chooser_focus_visible = false;
+                            SDL_StartTextInput(p.window);
                             break;
                         }
-                        int win_w = CHOOSER_W;
-                        SDL_GetWindowSize(p.chooser_win, &win_w, NULL);
-                        SDL_FRect sort_btn = get_chooser_sort_btn_rect(win_w);
-                        SDL_FRect edit_btn = get_chooser_edit_toggle_rect(win_w);
-                        SDL_FRect dl_btn   = get_chooser_download_btn_rect(win_w);
+                        if (p.chooser_search_active) {
+                            p.chooser_search_active = false;
+                            SDL_StopTextInput(p.window);
+                        }
 
                         if (point_in_rect(ev.button.x, ev.button.y, &dl_btn)) {
                             if (p.download_pid <= 0) {
@@ -4678,7 +5719,7 @@ int main(int argc, char **argv) {
                                 p.sort_menu_open = false;
                                 p.sort_menu_hover = -1;
                                 p.chooser_focus_visible = false;
-                                SDL_StartTextInput(p.chooser_win);
+                                SDL_StartTextInput(p.window);
                             }
                             break;
                         }
@@ -4692,7 +5733,7 @@ int main(int argc, char **argv) {
 
                         if (point_in_rect(ev.button.x, ev.button.y, &sort_btn)) {
                             p.sort_menu_open = !p.sort_menu_open;
-                            p.sort_menu_hover = -1;
+                            p.sort_menu_hover = p.sort_menu_open ? (int)p.sort_mode : -1;
                             break;
                         }
 
@@ -4713,30 +5754,27 @@ int main(int argc, char **argv) {
                             break;
                         }
 
-                        if (ev.button.y >= CHOOSER_LIST_TOP &&
+                        if (ev.button.x >= CHOOSER_PAD &&
+                            ev.button.x <= (float)win_w - CHOOSER_PAD &&
+                            ev.button.y >= CHOOSER_LIST_TOP &&
                             ev.button.y < CHOOSER_LIST_TOP + CHOOSER_VISIBLE_ROWS * CHOOSER_ROW_H) {
                             int slot = (int)((ev.button.y - CHOOSER_LIST_TOP) / CHOOSER_ROW_H);
                             int idx = p.lib_offset + slot;
                             if (slot >= 0 && slot < CHOOSER_VISIBLE_ROWS &&
-                                idx >= 0 && (size_t)idx < p.lib_count) {
+                                idx >= 0 && (size_t)idx < p.lib_filtered_count) {
+                                int lib_idx = p.lib_filtered[idx];
                                 if (p.chooser_edit_mode) {
-                                    p.meta_edit_item_idx = idx;
-                                    p.meta_edit_field = 0;
-                                    snprintf(p.meta_edit_title, sizeof(p.meta_edit_title), "%s", p.lib_items[idx].title);
-                                    snprintf(p.meta_edit_artist, sizeof(p.meta_edit_artist), "%s", p.lib_items[idx].artist);
-                                    p.meta_edit_cursor = (int)strlen(p.meta_edit_title);
-                                    p.meta_editor_open = true;
-                                    SDL_StartTextInput(p.chooser_win);
+                                    meta_editor_open_item(&p, lib_idx);
                                 } else {
-                                    play_external_file_if_supported(&p, p.lib_items[idx].path);
-                                    close_music_chooser(&p);
+                                    play_external_file_if_supported(&p, p.lib_items[lib_idx].path);
                                 }
                             }
+                            break;
                         }
-                        break;
                     }
+                    break;
 
-                    case SDL_EVENT_KEY_DOWN: {
+                case SDL_EVENT_KEY_DOWN: {
                         int delta = 0;
                         bool is_tab = false;
                         if (ev.key.key == SDLK_SPACE) {
@@ -4783,6 +5821,15 @@ int main(int argc, char **argv) {
                                 p.sort_menu_hover = -1;
                                 break;
                             }
+                            if (p.chooser_focus_visible && p.lib_selected_idx == -5) {
+                                p.chooser_search_active = true;
+                                p.chooser_search_cursor = (int)strlen(p.chooser_search_query);
+                                p.sort_menu_open = false;
+                                p.sort_menu_hover = -1;
+                                p.chooser_focus_visible = false;
+                                SDL_StartTextInput(p.window);
+                                break;
+                            }
                             if (p.chooser_focus_visible && p.lib_selected_idx == -4) {
                                 if (p.download_pid <= 0) {
                                     p.download_modal_open = true;
@@ -4791,7 +5838,7 @@ int main(int argc, char **argv) {
                                     p.sort_menu_open = false;
                                     p.sort_menu_hover = -1;
                                     p.chooser_focus_visible = false;
-                                    SDL_StartTextInput(p.chooser_win);
+                                    SDL_StartTextInput(p.window);
                                 }
                                 break;
                             }
@@ -4806,21 +5853,40 @@ int main(int argc, char **argv) {
                                 p.sort_menu_hover = p.sort_menu_open ? (int)p.sort_mode : -1;
                                 break;
                             }
-                            if (p.lib_selected_idx >= 0 && (size_t)p.lib_selected_idx < p.lib_count) {
+                            if (p.lib_selected_idx >= 0 && (size_t)p.lib_selected_idx < p.lib_filtered_count) {
+                                int lib_idx = p.lib_filtered[p.lib_selected_idx];
                                 if (p.chooser_edit_mode) {
-                                    int idx = p.lib_selected_idx;
-                                    p.meta_edit_item_idx = idx;
-                                    p.meta_edit_field = 0;
-                                    snprintf(p.meta_edit_title, sizeof(p.meta_edit_title), "%s", p.lib_items[idx].title);
-                                    snprintf(p.meta_edit_artist, sizeof(p.meta_edit_artist), "%s", p.lib_items[idx].artist);
-                                    p.meta_edit_cursor = (int)strlen(p.meta_edit_title);
-                                    p.meta_editor_open = true;
-                                    SDL_StartTextInput(p.chooser_win);
+                                    meta_editor_open_item(&p, lib_idx);
                                 } else {
-                                    play_external_file_if_supported(&p, p.lib_items[p.lib_selected_idx].path);
-                                    close_music_chooser(&p);
+                                    play_external_file_if_supported(&p, p.lib_items[lib_idx].path);
                                 }
                             }
+                            break;
+                        } else if (ev.key.key == SDLK_F) {
+                            p.chooser_search_active = true;
+                            p.chooser_search_cursor = (int)strlen(p.chooser_search_query);
+                            p.sort_menu_open = false;
+                            p.sort_menu_hover = -1;
+                            p.chooser_focus_visible = false;
+                            SDL_StartTextInput(p.window);
+                            break;
+                        } else if (ev.key.key == SDLK_D) {
+                            if (p.download_pid <= 0) {
+                                p.download_modal_open = !p.download_modal_open;
+                                if (p.download_modal_open) {
+                                    p.download_url[0] = '\0';
+                                    p.download_cursor = 0;
+                                    p.sort_menu_open = false;
+                                    p.sort_menu_hover = -1;
+                                    p.chooser_focus_visible = false;
+                                    SDL_StartTextInput(p.window);
+                                } else {
+                                    SDL_StopTextInput(p.window);
+                                }
+                            }
+                            break;
+                        } else if (ev.key.key == SDLK_Q || ev.key.key == SDLK_M) {
+                            close_music_chooser(&p);
                             break;
                         } else if (ev.key.key == SDLK_E) {
                             p.chooser_edit_mode = !p.chooser_edit_mode;
@@ -4830,10 +5896,7 @@ int main(int argc, char **argv) {
                         } else if (ev.key.key == SDLK_SLASH) {
                             p.chooser_show_shortcuts = !p.chooser_show_shortcuts;
                             p.chooser_shortcut_hover_idx = -1;
-                            int target_h = CHOOSER_H + (p.chooser_show_shortcuts ? 132 : 0);
-                            SDL_SetWindowMinimumSize(p.chooser_win, CHOOSER_W, target_h);
-                            SDL_SetWindowMaximumSize(p.chooser_win, CHOOSER_W, target_h);
-                            SDL_SetWindowSize(p.chooser_win, CHOOSER_W, target_h);
+                            apply_window_height(&p);
                             break;
                         } else if (ev.key.key == SDLK_ESCAPE) {
                             if (p.sort_menu_open) {
@@ -4842,9 +5905,7 @@ int main(int argc, char **argv) {
                             } else if (p.chooser_show_shortcuts) {
                                 p.chooser_show_shortcuts = false;
                                 p.chooser_shortcut_hover_idx = -1;
-                                SDL_SetWindowMinimumSize(p.chooser_win, CHOOSER_W, CHOOSER_H);
-                                SDL_SetWindowMaximumSize(p.chooser_win, CHOOSER_W, CHOOSER_H);
-                                SDL_SetWindowSize(p.chooser_win, CHOOSER_W, CHOOSER_H);
+                                apply_window_height(&p);
                             } else {
                                 close_music_chooser(&p);
                             }
@@ -4852,22 +5913,24 @@ int main(int argc, char **argv) {
                         }
 
                         if (delta != 0) {
-                            int count = (int)p.lib_count;
+                            int count = (int)p.lib_filtered_count;
                             if (is_tab) {
-                                /* Focus ring: Download (-4) -> Edit (-2) -> Sort (-3) -> Song 0..count-1 */
-                                int total = 3 + count;
+                                /* Focus ring: + (-4) -> Search (-5) -> Edit (-2) -> Sort (-3) -> Song 0..count-1 */
+                                int total = 4 + count;
                                 int pos;
                                 if (p.lib_selected_idx == -4) pos = 0;
-                                else if (p.lib_selected_idx == -2) pos = 1;
-                                else if (p.lib_selected_idx == -3) pos = 2;
-                                else if (p.lib_selected_idx >= 0 && p.lib_selected_idx < count) pos = 3 + p.lib_selected_idx;
+                                else if (p.lib_selected_idx == -5) pos = 1;
+                                else if (p.lib_selected_idx == -2) pos = 2;
+                                else if (p.lib_selected_idx == -3) pos = 3;
+                                else if (p.lib_selected_idx >= 0 && p.lib_selected_idx < count) pos = 4 + p.lib_selected_idx;
                                 else pos = (delta < 0) ? 0 : (total - 1);
 
                                 pos = (pos + delta + total) % total;
                                 if (pos == 0) p.lib_selected_idx = -4;
-                                else if (pos == 1) p.lib_selected_idx = -2;
-                                else if (pos == 2) p.lib_selected_idx = -3;
-                                else p.lib_selected_idx = pos - 3;
+                                else if (pos == 1) p.lib_selected_idx = -5;
+                                else if (pos == 2) p.lib_selected_idx = -2;
+                                else if (pos == 3) p.lib_selected_idx = -3;
+                                else p.lib_selected_idx = pos - 4;
                             } else if (count > 0) {
                                 if (p.lib_selected_idx < 0) {
                                     p.lib_selected_idx = (delta < 0) ? (count - 1) : 0;
@@ -4894,8 +5957,17 @@ int main(int argc, char **argv) {
             }
 
             switch (ev.type) {
+                case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+                    if (p.window && ev.window.windowID == SDL_GetWindowID(p.window)) {
+                        if (!p.headless && !p.bound_mode) {
+                            begin_handoff_to_bound(&p, true);
+                        } else {
+                            running = false;
+                        }
+                    }
+                    break;
                 case SDL_EVENT_QUIT:
-                    if (!p.headless && !p.bound_mode) {
+                    if (!p.headless && !p.bound_mode && p.window) {
                         begin_handoff_to_bound(&p, true);
                     } else {
                         running = false;
@@ -4907,7 +5979,9 @@ int main(int argc, char **argv) {
 						    }
 						    break;
 								case SDL_EVENT_SYSTEM_THEME_CHANGED:
-								/* resolve_theme_palette() runs on each frame; ensure window size stays intact */
+								invalidate_theme_cache();
+								ui_dirty = true;
+								/* ensure window size stays intact */
 								if (p.show_nerd_info) {
 				   		     apply_window_height(&p);
 								}
@@ -4955,7 +6029,8 @@ int main(int argc, char **argv) {
                     update_hover_cursor(&p, -1.0f, -1.0f);
                     break;
 
-                case SDL_EVENT_MOUSE_MOTION:
+                case SDL_EVENT_MOUSE_MOTION: {
+                    int prev_sc_hover = p.shortcut_hover_idx;
                     p.shortcut_hover_idx = -1;
                     if (p.show_shortcuts) {
                         int win_w = WIN_W;
@@ -4970,6 +6045,9 @@ int main(int argc, char **argv) {
                             }
                         }
                     }
+                    if (p.shortcut_hover_idx != prev_sc_hover) {
+                        ui_dirty = true;
+                    }
                     if (p.shortcut_hover_idx >= 0) {
                         if (p.cursor_hand && !p.using_hand_cursor) {
                             p.using_hand_cursor = true;
@@ -4979,6 +6057,7 @@ int main(int argc, char **argv) {
                         update_hover_cursor(&p, ev.motion.x, ev.motion.y);
                     }
                     break;
+                }
 
                 case SDL_EVENT_MOUSE_BUTTON_DOWN:
                     if (ev.button.button == SDL_BUTTON_LEFT) {
@@ -5088,14 +6167,22 @@ int main(int argc, char **argv) {
                             apply_window_height(&p);
                             break;
 
+                        case SDLK_M:
+                            open_music_chooser(&p);
+                            break;
+
                         case SDLK_Q:
                         case SDLK_ESCAPE:
-                            if (!p.headless && !p.bound_mode) {
-												        begin_handoff_to_bound(&p, true);
-												    } else {
-												        running = false;
-												    }
-												    break;
+                            if (ev.key.key == SDLK_ESCAPE && p.show_shortcuts) {
+                                p.show_shortcuts = false;
+                                p.shortcut_hover_idx = -1;
+                                apply_window_height(&p);
+                            } else if (!p.headless && !p.bound_mode) {
+                                begin_handoff_to_bound(&p, true);
+                            } else {
+                                running = false;
+                            }
+                            break;
                         default:
                             break;
                     }
@@ -5109,6 +6196,11 @@ int main(int argc, char **argv) {
         if (p.headless) {
             headless_ipc_poll(&p, headless_fifo_fd);
         }
+        bool prev_paused = p.paused;
+        int prev_track_idx = p.track_idx;
+        int prev_vol = p.volume;
+        bool prev_shuf = p.shuffle_enabled;
+        bool prev_bound = p.bound_mode;
         session_tick(&p, &running);
         if (p.mpris_ok && p.bus) {
             sd_bus_message *m = NULL;
@@ -5133,7 +6225,7 @@ int main(int argc, char **argv) {
                 if (WIFEXITED(dl_status) && WEXITSTATUS(dl_status) == 0) {
                     snprintf(p.download_status, sizeof(p.download_status), "Download complete!");
                     rescan_playlist(&p);
-                    if (p.chooser_win) {
+                    if (p.chooser_open) {
                         refresh_music_library(&p);
                     }
                 } else {
@@ -5168,6 +6260,15 @@ int main(int argc, char **argv) {
             feed_audio(&p);
         }
 
+        if (artist_suggestion_tick(&p, SDL_GetTicks())) {
+            ui_dirty = true;
+        }
+
+        if (p.paused != prev_paused || p.track_idx != prev_track_idx ||
+            p.volume != prev_vol || p.shuffle_enabled != prev_shuf ||
+            p.bound_mode != prev_bound) {
+            ui_dirty = true;
+        }
         int cur_sec = (int)p.current_pos_sec;
         if (cur_sec != last_drawn_sec) {
             last_drawn_sec = cur_sec;
@@ -5177,9 +6278,6 @@ int main(int argc, char **argv) {
         if (ui_dirty) {
             if (!p.headless) {
                 render_ui(&p);
-                if (p.chooser_win) {
-                    render_music_chooser(&p);
-                }
             }
             ui_dirty = false;
         }
